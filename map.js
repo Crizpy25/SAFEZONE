@@ -103,10 +103,15 @@ function initializeMap() {
 
     try {
         map = L.map('map', {
-            minZoom: 13.2,
+            minZoom: 13,
             maxZoom: 18,
-            maxBoundsViscosity: 0.3
+            maxBounds: L.latLngBounds(
+                [10.6500, 122.4700],
+                [10.8100, 122.6300]
+            ),
+            maxBoundsViscosity: 0.8
         }).setView([10.7202, 122.5525], 13);
+        window._mapInitialized = true;
     } catch (e) {
         console.error('Failed to create Leaflet map:', e);
         return;
@@ -114,15 +119,12 @@ function initializeMap() {
 
     try {
         L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-            attribution: '© OpenStreetMap'
+            attribution: '© OpenStreetMap contributors',
+            maxZoom: 18
         }).addTo(map);
     } catch (e) {
         console.error('Failed to add tile layer:', e);
     }
-
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        attribution: '© OpenStreetMap'
-    }).addTo(map);
 
     // Station layers start hidden; the existing Police/Fire/Hospital controls
     // let each user choose which reference markers to show.
@@ -1061,7 +1063,6 @@ function openNotificationDetailsModal(report) {
 
      modal.classList.remove('hidden');
      modal.classList.add('flex');
-     console.log('[Notification] Modal shown. Classes:', modal.className);
  }
 
  function closeNotificationDetailsModal() {
@@ -1179,7 +1180,7 @@ function renderNotificationPanel() {
                         <div>
                             <div class="flex flex-wrap items-center gap-2">
                                 <p class="text-sm font-semibold uppercase tracking-wide text-slate-800">${escapeMapHtml(category)}</p>
-                                <span class="rounded-full px-2 py-0.5 text-[10px] font-semibold ${getNotificationBadgeClass(status)}">${escapeMapHtml(status)}</span>
+                                <span class="rounded-full px-2 py-0.5 text-xs font-semibold ${getNotificationBadgeClass(status)}">${escapeMapHtml(status)}</span>
                             </div>
                             <p class="mt-1 text-sm text-slate-700 line-clamp-3">${escapeMapHtml(description)}</p>
                         </div>
@@ -1426,7 +1427,7 @@ function getIncidentPopupHtml(report, id) {
             <div style="margin-top:10px; display:flex; gap:8px;">
                 <button onclick="markAsResolved('${id}')"
                     style="flex:1;background:#28a745;color:white;border:none;padding:8px;border-radius:4px;cursor:pointer;font-weight:600;font-size:13px;">
-                    DONE
+                    CONFIRM REPORT
                 </button>
                 <button onclick="markAsCancelled('${id}')"
                     style="flex:1;background:#dc3545;color:white;border:none;padding:8px;border-radius:4px;cursor:pointer;font-weight:600;font-size:13px;">
@@ -1607,6 +1608,7 @@ function removeMarkerFromMap(id) {
     if (!window.incidentLayer) return;
     window.incidentLayer.eachLayer(layer => {
         if (String(layer.incidentId) === String(id)) {
+
             layer._popupPinned = false;
             try { layer.closePopup(); } catch (e) { /* ignore */ }
             window.incidentLayer.removeLayer(layer);
