@@ -88,7 +88,8 @@ const adminState = {
     packetGraph: null,
     packetSeries: null,
     audioLevelGraph: null,
-    audioLevelSeries: null
+    audioLevelSeries: null,
+    dispatchReconnectTimer: null
 };
 
 // DOM references
@@ -960,7 +961,7 @@ async function pollForIncomingEmergencyCalls() {
 function startIncomingCallPolling() {
     if (adminState.dispatchPollTimer) return;
     pollForIncomingEmergencyCalls();
-    adminState.dispatchPollTimer = window.setInterval(pollForIncomingEmergencyCalls, 2500);
+    adminState.dispatchPollTimer = window.setInterval(pollForIncomingEmergencyCalls, 1000);
     console.log('[Incoming Call] Database polling fallback started');
 }
 
@@ -969,6 +970,9 @@ function stopIncomingCallPolling() {
     adminState.dispatchPollTimer = null;
     adminState.dispatchPollInFlight = false;
 }
+
+const INCOMING_CALL_POLL_MS = 1000;
+const DISPATCH_RETRY_MS = 2000;
 
 async function initializeAdminPeer() {
     if (typeof window.Peer !== 'function') throw new Error('PeerJS library did not load');
@@ -1145,6 +1149,11 @@ async function subscribeToCallDispatches() {
             });
         });
 
+        adminState.dispatchChannel.on('broadcast', { event: 'call-reconnect' }, (payload) => {
+            console.log('[CallDispatch] Reconnect signal received');
+            scheduleDispatchReconnect('received broadcast');
+        });
+
         adminState.dispatchReady = new Promise((resolve, reject) => {
             const timeout = window.setTimeout(() => reject(new Error('Supabase Realtime subscription timed out')), 10000);
             adminState.dispatchChannel.subscribe((status, err) => {
@@ -1154,6 +1163,7 @@ async function subscribeToCallDispatches() {
                     resolve();
                 } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
                     window.clearTimeout(timeout);
+                    scheduleDispatchReconnect(`subscription ${status}`);
                     reject(err || new Error(`Supabase Realtime subscription ${status}`));
                 }
             });
@@ -1714,12 +1724,8 @@ function handleCallAcceptedBroadcast(callId, acceptedBy) {
 
     adminState.claimedAlertIds.add(String(adminState.activeAlertId || callId));
 
-    const shouldNotify = adminState.callState === CALL_STATES.RINGING || adminState.pendingIncomingUi;
-
-    if (adminState.pc) {
-        adminState.pc.close();
-        adminState.pc = null;
-    }
+    const shouldNotify = adminState.callState === CALL_STATES.RINGING && !adminState.isCleaningUp;
+    cleanupCall({ finishAlert: false });
     const unacceptedPeerCall = adminState.incomingPeerCall;
     if (unacceptedPeerCall && typeof unacceptedPeerCall.close === 'function') {
         try { unacceptedPeerCall.close(); } catch (_) { /* ignore */ }
