@@ -856,7 +856,7 @@ function openMapReportDetails(report) {
     const location = getNotificationLocation(report);
     const timestamp = formatNotificationTimestamp(report);
     const lat = Number(report.latitude || report.lat);
-    const lng = Number(report.longitude || report.long || report.longtitude);
+    const lng = Number(report.longitude || report?.long || report?.longtitude);
     const isTerminal = status === 'RESOLVED' || status === 'CANCELLED';
 
     if (!isTerminal && Number.isFinite(lat) && Number.isFinite(lng) && map) {
@@ -921,9 +921,12 @@ function openMapReportDetails(report) {
                 <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Reporter Device ID</dt>
                 <dd class="mt-1 break-words text-sm text-slate-800">${deviceId ? escapeMapHtml(deviceId) : '-'}</dd>
             </div>
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Location</dt>
-                <dd class="mt-1 break-words text-sm text-slate-800">${escapeMapHtml(location)}</dd>
+            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 sm:col-span-2">
+                <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Location Information</dt>
+                <dd class="mt-2 space-y-2 text-sm text-slate-800">
+                    <div><span class="block text-xs font-semibold text-slate-500">Location Name</span><span class="mt-1 block break-words font-medium">${escapeMapHtml(location)}</span></div>
+                    ${Number.isFinite(lat) && Number.isFinite(lng) ? `<div class="border-t border-slate-200 pt-2"><span class="block text-xs font-semibold text-slate-500">Location Coordinates</span><span class="mt-1 block break-all font-mono text-sm text-slate-800">${escapeMapHtml(`${lat.toFixed(6)}, ${lng.toFixed(6)}`)}</span></div>` : ''}
+                </dd>
             </div>
             ${metaFields || ''}
             ${getHandledBySectionHtml(report)}
@@ -958,7 +961,7 @@ function openNotificationDetailsModal(report) {
     }
 
     const lat = Number(report.latitude || report.lat);
-    const lng = Number(report.longitude || report.long || report.longtitude);
+    const lng = Number(report.longitude || report?.long || report?.longtitude);
     const reporterName = report.reporter_name || report.reporterName || report.name || report.fullname || null;
     const contactNumber = report.phone_number || report.contact_number || report.contactNumber || report.phone || null;
 
@@ -1009,63 +1012,30 @@ function openNotificationDetailsModal(report) {
         </div>
         <dl class="mt-5 grid gap-3 sm:grid-cols-2">
             <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Report ID</dt>
-                <dd class="mt-1 break-words text-sm text-slate-800">${escapeMapHtml(String(report.id || '-'))}</dd>
-            </div>
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
                 <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Status</dt>
                 <dd class="mt-1 break-words text-sm text-slate-800"><span class="rounded-full px-2 py-0.5 text-xs font-semibold ${getNotificationBadgeClass(status)}">${escapeMapHtml(status)}</span></dd>
-            </div>
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Date</dt>
-                <dd class="mt-1 break-words text-sm text-slate-800">${escapeMapHtml(dateStr)}</dd>
-            </div>
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Time</dt>
-                <dd class="mt-1 break-words text-sm text-slate-800">${escapeMapHtml(timeStr)}</dd>
-            </div>
-            ${reporterName ? `
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Reporter's Name</dt>
-                <dd class="mt-1 break-words text-sm text-slate-800">${escapeMapHtml(reporterName)}</dd>
-            </div>
-            ` : ''}
-            ${contactNumber ? `
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Contact Number</dt>
-                <dd class="mt-1 break-words text-sm text-slate-800">${escapeMapHtml(contactNumber)}</dd>
-            </div>
-            ` : ''}
-            ${Number.isFinite(lat) ? `
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Latitude</dt>
-                <dd class="mt-1 break-words text-sm text-slate-800">${escapeMapHtml(String(lat.toFixed(5)))}</dd>
-            </div>
-            ` : ''}
-            ${Number.isFinite(lng) ? `
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Longitude</dt>
-                <dd class="mt-1 break-words text-sm text-slate-800">${escapeMapHtml(String(lng.toFixed(5)))}</dd>
-            </div>
-            ` : ''}
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Location</dt>
-                <dd class="mt-1 break-words text-sm text-slate-800">${escapeMapHtml(location)}</dd>
             </div>
             <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
                 <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Reporter Device ID</dt>
                 <dd class="mt-1 break-words text-sm text-slate-800">${deviceId ? escapeMapHtml(deviceId) : '-'}</dd>
             </div>
+            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 sm:col-span-2">
+                <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Location Information</dt>
+                <dd class="mt-2 space-y-2 text-sm text-slate-800">
+                    <div><span class="block text-xs font-semibold text-slate-500">Location Name</span><span class="mt-1 block break-words font-medium">${escapeMapHtml(location)}</span></div>
+                    ${Number.isFinite(lat) && Number.isFinite(lng) ? `<div class="border-t border-slate-200 pt-2"><span class="block text-xs font-semibold text-slate-500">Location Coordinates</span><span class="mt-1 block break-all font-mono text-sm text-slate-800">${escapeMapHtml(`${lat.toFixed(6)}, ${lng.toFixed(6)}`)}</span></div>` : ''}
+                </dd>
+            </div>
             ${metaFields || ''}
             ${getHandledBySectionHtml(report)}
-         </dl>
-     `;
+        </dl>
+    `;
 
-     modal.classList.remove('hidden');
-     modal.classList.add('flex');
- }
+    modal.classList.remove('hidden');
+    modal.classList.add('flex');
+}
 
- function closeNotificationDetailsModal() {
+function closeNotificationDetailsModal() {
     const modal = document.getElementById('notificationDetailsModal');
     if (modal) {
         modal.classList.add('hidden');
@@ -1105,12 +1075,13 @@ function getReporterDeviceId(report) {
 }
 
 function getNotificationLocation(report) {
-    const lat = report?.latitude ?? report?.lat;
-    const lng = report?.longitude ?? report?.long ?? report?.longtitude;
-    if (lat != null && lng != null && !Number.isNaN(Number(lat)) && !Number.isNaN(Number(lng))) {
-        return `${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)}`;
-    }
-    return report?.location || report?.address || 'Location unavailable';
+    const locationName = report?.location_name;
+    if (locationName && String(locationName).trim()) return String(locationName).trim();
+
+    const savedAddress = report?.address || report?.location;
+    if (savedAddress && String(savedAddress).trim()) return String(savedAddress).trim();
+
+    return '';
 }
 
 function formatNotificationTimestamp(report) {
@@ -1165,9 +1136,7 @@ function renderNotificationPanel() {
         const imageUrl = getNotificationImageUrl(report);
         const isSelected = String(selectedNotificationId) === String(report.id);
         const description = String(report.description || 'No description provided').slice(0, 140);
-        const clickHandler = status === 'RESOLVED' || status === 'CANCELLED'
-            ? `openNotificationDetails('${report.id}')`
-            : `handleActiveNotificationClick('${report.id}')`;
+        const clickHandler = `handleNotificationClick(event, '${report.id}')`;
         return `
             <button type="button"
                 onclick="${clickHandler}"
@@ -1199,6 +1168,9 @@ function renderNotificationPanel() {
 }
 
 function focusReportOnMap(id, report) {
+    const status = normalizeNotificationStatus(report?.status);
+    if (status === 'RESOLVED' || status === 'CANCELLED') return false;
+
     if (!map) return false;
 
     let marker = null;
@@ -1241,8 +1213,7 @@ function handleActiveNotificationClick(id) {
 
     const status = normalizeNotificationStatus(report.status);
     if (status === 'RESOLVED' || status === 'CANCELLED') {
-        openNotificationDetails(id);
-        focusReportOnMap(id, report);
+        openNotificationDetailsModal(report);
         return;
     }
 
@@ -1252,66 +1223,19 @@ function handleActiveNotificationClick(id) {
 }
 
 function selectNotification(id) {
-    selectedNotificationId = String(id);
-    renderNotificationPanel();
-
-    const report = window.allIncidents?.find(n => String(n.id) === String(id));
-    if (!report) return;
-
-    if (!map) {
-        openNotificationDetailsModal(report);
-        return;
-    }
-
-    let foundMarker = false;
-    if (window.incidentLayer) {
-        window.incidentLayer.eachLayer(layer => {
-            if (String(layer.incidentId) === String(id)) {
-                foundMarker = true;
-                const status = String(layer._report?.status || '').toLowerCase().trim();
-                if (status !== 'resolved' && status !== 'cancelled') {
-                    map.flyTo(layer.getLatLng(), 15, { animate: true });
-                    layer.openPopup();
-                }
-            }
-        });
-    }
-
-    if (!foundMarker) {
-        const status = String(report.status || '').toLowerCase().trim();
-        if (status === 'resolved' || status === 'cancelled') {
-            openNotificationDetailsModal(report);
-            return;
-        }
-
-        const lat = Number(report.latitude || report.lat);
-        const lng = Number(report.longitude || report.long || report.longtitude);
-        if (Number.isFinite(lat) && Number.isFinite(lng)) {
-            map.flyTo([lat, lng], 15, { animate: true });
-        }
-    }
-
-    openNotificationDetailsModal(report);
+    handleNotificationClick(null, id);
 }
 
 function panToIncident(id) {
-    selectNotification(id);
+    handleNotificationClick(null, id);
 }
 
 function openNotificationDetails(id) {
-    selectedNotificationId = String(id);
-    renderNotificationPanel();
+    handleNotificationClick(null, id);
+}
 
-    const report = window.allIncidents?.find(n => String(n.id) === String(id));
-    if (!report) {
-        console.warn('[Notification] Report not found for id:', id, 'allIncidents:', window.allIncidents);
-        return;
-    }
-
-    if (map) {
-        focusReportOnMap(id, report);
-    }
-    openNotificationDetailsModal(report);
+function openTerminalNotificationDetails(event, id) {
+    handleNotificationClick(event, id);
 }
 
 async function loadReports() {
@@ -1374,6 +1298,20 @@ function getHandledByHtml(report, id) {
     return '';
 }
 
+function getReportCompleteAddress(report) {
+    const locationName = report?.location_name;
+    if (locationName && String(locationName).trim()) return String(locationName).trim();
+
+    const savedAddress = report?.address || report?.location;
+    if (savedAddress && String(savedAddress).trim()) return String(savedAddress).trim();
+
+    return '';
+}
+
+function getReportPopupLocation(report) {
+    return getReportCompleteAddress(report);
+}
+
 function getIncidentPopupHtml(report, id) {
     const lat = Number(report.latitude || report.lat);
     const lng = Number(report.longitude || report.long || report.longtitude);
@@ -1388,20 +1326,24 @@ function getIncidentPopupHtml(report, id) {
                 ? getRecommendedFireStation(lat, lng)
                 : getRecommendedHospital(lat, lng)
         : null;
-    const stationCount = getAvailableStationCount(report.category);
+    const completeAddress = getReportCompleteAddress(report);
     const recommendedHtml = recommended ? `
         <div style="margin-top:10px; border-top:1px solid #e2e8f0; padding-top:8px;">
             <div style="font-size:11px; font-weight:700; color:#0f172a; text-transform:uppercase; letter-spacing:.05em; margin-bottom:6px;">
-                Suggested Station Contact
+                Nearest Station
             </div>
             <div style="font-size:13px; color:#334155; line-height:1.5;">
                 <div style="font-weight:700; color:#0f172a;">${escapeMapHtml(recommended.name)}</div>
                 <div style="font-size:12px; color:#64748b; margin-top:2px;">📏 ${escapeMapHtml(formatDistance(recommended.distanceKm))}</div>
                 <div style="font-size:12px; color:#64748b; margin-top:6px;">Contact Number: <span style="font-weight:700; color:#000000;">${escapeMapHtml(recommended.hotline || 'Not Available')}</span></div>
-                <div style="font-size:12px; color:#64748b; margin-top:6px;">Available Stations: <span style="font-weight:700; color:#000000;">${stationCount}</span></div>
+                <div style="font-size:12px; color:#334155; margin-top:6px; line-height:1.45;"><strong>Address:</strong> ${escapeMapHtml(completeAddress)}</div>
             </div>
         </div>
-    ` : '';
+    ` : `
+        <div style="margin-top:10px; border-top:1px solid #e2e8f0; padding-top:8px;">
+            <div style="font-size:12px; color:#334155; line-height:1.45;"><strong>Address:</strong> ${escapeMapHtml(completeAddress)}</div>
+        </div>
+    `;
 
     return `
         <div style="min-width:220px; max-width:260px;">
@@ -1463,6 +1405,7 @@ function addIncidentMarker(report) {
     marker._nearest = getNearestAgencies(report.category, lat, lng);
 
     marker.bindPopup(getIncidentPopupHtml(report, id), { maxWidth: 260, minWidth: 260, direction: 'auto', autoPan: false });
+    refreshReportPopupAddress(report, marker);
 
     marker._popupPinned = false;
     let popupCloseTimer = null;
@@ -1617,6 +1560,7 @@ function removeMarkerFromMap(id) {
     renderNotificationPanel();
     updateActiveCounters();
     if (typeof window.refreshMapSize === 'function') {
+
         window.refreshMapSize();
     }
 }
@@ -1647,6 +1591,10 @@ window.supabaseClient
         updateActiveCounters();
 
         if (!markerAdded) return;
+
+       
+
+       
 
         try {
             new Audio('https://www.soundjay.com/buttons/beep-01a.mp3').play().catch(() => {});
@@ -1712,6 +1660,8 @@ window.selectNotification = selectNotification;
 window.handleActiveNotificationClick = handleActiveNotificationClick;
 window.openNotificationDetails = openNotificationDetails;
 window.closeNotificationDetailsModal = closeNotificationDetailsModal;
+window.loadReports = loadReports;
+window.addIncidentMarker = addIncidentMarker;
 window.markAsResolved = markAsResolved;
 window.markAsCancelled = markAsCancelled;
 window.refreshMapSize = function refreshMapSize() {
@@ -1781,3 +1731,52 @@ if (document.readyState === 'loading') {
 } else {
     setTimeout(tryInitializeMap, 0);
 }
+
+function handleNotificationClick(event, id) {
+    event?.preventDefault?.();
+    event?.stopPropagation?.();
+
+    const report = window.allIncidents?.find(n => String(n.id) === String(id));
+    if (!report) return;
+
+    const status = normalizeNotificationStatus(report.status);
+
+    if (status === 'RESOLVED' || status === 'CANCELLED') {
+        openNotificationDetailsModal(report);
+        return;
+    }
+
+    selectedNotificationId = String(id);
+    renderNotificationPanel();
+    focusReportOnMap(id, report);
+}
+
+// New code starts here
+
+const reportAddressCache = new Map();
+
+async function refreshReportPopupAddress(report, marker) {
+    const lat = Number(report?.latitude ?? report?.lat);
+    const lng = Number(report?.longitude ?? report?.long ?? report?.longtitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+
+    const id = String(report?.id || `${lat},${lng}`);
+    if (reportAddressCache.has(id) || report?.address || report?.location) return;
+
+    try {
+        const params = new URLSearchParams({ format: 'jsonv2', lat: String(lat), lon: String(lng), addressdetails: '1' });
+        const response = await fetch(`https://nominatim.openstreetmap.org/reverse?${params}`, { headers: { 'Accept': 'application/json' } });
+        if (!response.ok) return;
+        const result = await response.json();
+        const address = String(result?.display_name || '').trim();
+        if (!address) return;
+
+        reportAddressCache.set(id, address);
+        report.location_name = address;
+        if (marker?.isPopupOpen?.()) {
+            marker.setPopupContent(getIncidentPopupHtml(report, String(report.id)));
+        }
+    } catch (_) { /* Preserve existing report data when reverse geocoding is unavailable. */ }
+}
+
+// New code ends here
