@@ -85,6 +85,111 @@ window.openLightbox = function(url) {
             return `<span class="inline-flex rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ring-inset ${styles[key]}">${stationAdminEscape(label)}</span>`;
         }
 
+        const stationLocationCache = new Map();
+        const stationLocationRequests = new Map();
+
+        function stationCoordinates(station) {
+            const latitude = Number(station?.latitude);
+            const longitude = Number(station?.longitude);
+            return Number.isFinite(latitude) && Number.isFinite(longitude)
+                ? { latitude, longitude }
+                : null;
+        }
+
+        function stationCoordinateKey(station) {
+            const coordinates = stationCoordinates(station);
+            return coordinates ? `${coordinates.latitude.toFixed(7)},${coordinates.longitude.toFixed(7)}` : '';
+        }
+
+        function copyIconMarkup() {
+            return '<svg aria-hidden="true" class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+        }
+
+        function copyButtonMarkup(value, label) {
+            if (!value) return '';
+            return `<button type="button" data-copy-value="${stationAdminEscape(value)}" class="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-600 transition hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700" title="Copy ${stationAdminEscape(label)}" aria-label="Copy ${stationAdminEscape(label)}">${copyIconMarkup()}<span data-copy-label>Copy</span></button>`;
+        }
+
+        async function copyStationValue(value, button) {
+            const text = String(value || '').trim();
+            if (!text || !button) return;
+            try {
+                if (navigator.clipboard?.writeText) {
+                    await navigator.clipboard.writeText(text);
+                } else {
+                    const input = document.createElement('textarea');
+                    input.value = text;
+                    input.style.position = 'fixed';
+                    input.style.opacity = '0';
+                    document.body.appendChild(input);
+                    input.focus();
+                    input.select();
+                    document.execCommand('copy');
+                    input.remove();
+                }
+                const label = button.querySelector('[data-copy-label]');
+                if (label) {
+                    const original = label.textContent;
+                    label.textContent = 'Copied!';
+                    window.setTimeout(() => { label.textContent = original; }, 1400);
+                }
+            } catch (error) {
+                console.warn('[Responders] Clipboard copy failed:', error);
+            }
+        }
+
+        function bindStationCopyButtons() {
+            document.querySelectorAll('#stationAdminRows [data-copy-value]').forEach(button => {
+                if (button.dataset.copyBound === 'true') return;
+                button.dataset.copyBound = 'true';
+                button.addEventListener('click', event => {
+                    event.stopPropagation();
+                    copyStationValue(button.dataset.copyValue, button);
+                });
+            });
+        }
+
+        async function resolveStationExactLocation(station) {
+            const savedLocation = String(station?.location_name || '').trim();
+            if (savedLocation) return savedLocation;
+
+            const key = stationCoordinateKey(station);
+            if (!key) return '';
+            if (stationLocationCache.has(key)) return stationLocationCache.get(key);
+            if (stationLocationRequests.has(key)) return stationLocationRequests.get(key);
+
+            const request = (async () => {
+                try {
+                    const resolver = window.reverseGeocodeCoordinates;
+                    const value = resolver ? String(await resolver(Number(station.latitude), Number(station.longitude)) || '').trim() : '';
+                    stationLocationCache.set(key, value);
+                    return value;
+                } catch (error) {
+                    console.warn('[Responders] Exact location lookup failed:', { key, message: error?.message || String(error) });
+                    stationLocationCache.set(key, '');
+                    return '';
+                } finally {
+                    stationLocationRequests.delete(key);
+                }
+            })();
+
+            stationLocationRequests.set(key, request);
+            return request;
+        }
+
+        async function loadStationExactLocations(records) {
+            for (const station of records) {
+                const location = await resolveStationExactLocation(station);
+                const cell = Array.from(document.querySelectorAll('#stationAdminRows [data-station-location-id]'))
+                    .find(element => String(element.dataset.stationLocationId) === String(station.id));
+                if (location) station.location_name = location;
+                if (!cell) continue;
+                cell.textContent = location || (stationCoordinates(station) ? 'Location unavailable' : 'No coordinates');
+                cell.classList.toggle('text-slate-500', !location);
+                cell.classList.toggle('text-slate-700', Boolean(location));
+            }
+        }
+
         function renderStationAdminRows() {
             const rows = document.getElementById('stationAdminRows');
             const status = document.getElementById('stationAdminStatus');
@@ -97,7 +202,7 @@ window.openLightbox = function(url) {
                 : stationAdminRecords.filter((station) => String(station.station_type || '').toLowerCase() === String(currentFilter).toLowerCase());
 
             if (!filteredRecords.length) {
-                rows.innerHTML = '<tr><td colspan="6" class="px-4 py-10 text-center text-sm text-slate-500">No stations found.</td></tr>';
+                rows.innerHTML = '<tr><td colspan="7" class="px-4 py-10 text-center text-sm text-slate-500">No stations found.</td></tr>';
                 if (status) {
                     const suffix = currentFilter === 'all' ? 'stations' : `${stationTypeLabel(currentFilter)} stations`;
                     status.textContent = `0 ${suffix}`;
@@ -109,15 +214,19 @@ window.openLightbox = function(url) {
                 <tr class="hover:bg-slate-50">
                     <td class="px-4 py-3 text-sm font-semibold text-slate-800">${stationAdminEscape(station.station_name)}</td>
                     <td class="px-4 py-3 text-sm">${getStationTypeBadge(station.station_type)}</td>
-                    <td class="px-4 py-3 text-sm text-slate-600">${stationAdminEscape(station.phone_number || 'Not Available')}</td>
+                    <td class="px-4 py-3 text-sm text-slate-600"><div class="flex items-center gap-2"><span>${stationAdminEscape(station.phone_number || 'Not Available')}</span>${copyButtonMarkup(station.phone_number, 'phone number')}</div></td>
+                    <td class="max-w-xs px-4 py-3 text-sm text-slate-700" data-station-location-id="${stationAdminEscape(station.id)}">${stationAdminEscape(station.location_name || (stationCoordinates(station) ? 'Resolving location…' : 'No coordinates'))}</td>
                     <td class="px-4 py-3 text-sm text-slate-600">${stationAdminEscape(station.latitude)}</td>
-                    <td class="px-4 py-3 text-sm text-slate-600">${stationAdminEscape(station.longitude)}</td>
+                    <td class="px-4 py-3 text-sm text-slate-600"><div class="flex items-center gap-2"><span>${stationAdminEscape(station.longitude)}</span>${copyButtonMarkup(stationCoordinates(station) ? `${stationCoordinates(station).latitude}, ${stationCoordinates(station).longitude}` : '', 'coordinates')}</div></td>
                     <td class="px-4 py-3 text-right text-sm">
                         <button type="button" data-station-action="edit" data-station-id="${stationAdminEscape(station.id)}" class="mr-3 font-semibold text-blue-600 hover:text-blue-800">Edit</button>
                         <button type="button" data-station-action="delete" data-station-id="${stationAdminEscape(station.id)}" class="font-semibold text-red-600 hover:text-red-800">Delete</button>
                     </td>
                 </tr>
             `).join('');
+
+            bindStationCopyButtons();
+            loadStationExactLocations(filteredRecords);
 
             rows.querySelectorAll('[data-station-action]').forEach((button) => {
                 button.addEventListener('click', () => {
@@ -156,7 +265,7 @@ window.openLightbox = function(url) {
             if (error) {
                 console.error('Error loading station management records:', error);
                 status.textContent = 'Unable to load stations.';
-                rows.innerHTML = `<tr><td colspan="6" class="px-4 py-10 text-center text-sm text-red-500">${stationAdminEscape(error.message)}</td></tr>`;
+                rows.innerHTML = `<tr><td colspan="7" class="px-4 py-10 text-center text-sm text-red-500">${stationAdminEscape(error.message)}</td></tr>`;
                 return;
             }
 
@@ -174,8 +283,11 @@ window.openLightbox = function(url) {
             document.getElementById('stationName').value = station?.station_name || '';
             document.getElementById('stationType').value = station?.station_type || 'police';
             document.getElementById('stationPhoneNumber').value = station?.phone_number || '';
-            document.getElementById('stationLatitude').value = station?.latitude ?? '';
-            document.getElementById('stationLongitude').value = station?.longitude ?? '';
+            document.getElementById('stationLocationName').value = station?.location_name || '';
+            document.getElementById('stationLocationError').classList.add('hidden');
+            document.getElementById('stationLocationStatus').textContent = station?.location_name
+                ? 'Saved location name loaded. Coordinates will be preserved unless the location is changed.'
+                : 'Enter the station\'s complete address. SAFEZONE will generate the coordinates.';
             document.getElementById('stationModalTitle').textContent = station ? 'Edit Station' : 'Add Station';
             document.getElementById('stationSubmitButton').textContent = station ? 'Save Changes' : 'Save Station';
             modal.classList.remove('hidden');
@@ -226,18 +338,18 @@ window.openLightbox = function(url) {
             event.preventDefault();
             const submitButton = document.getElementById('stationSubmitButton');
             const id = document.getElementById('stationId').value;
-            const latitude = Number(document.getElementById('stationLatitude').value);
-            const longitude = Number(document.getElementById('stationLongitude').value);
-            const station = {
-                station_name: document.getElementById('stationName').value.trim(),
-                station_type: document.getElementById('stationType').value,
-                phone_number: document.getElementById('stationPhoneNumber').value.trim(),
-                latitude,
-                longitude
-            };
+            const locationInput = document.getElementById('stationLocationName');
+            const locationError = document.getElementById('stationLocationError');
+            const locationStatus = document.getElementById('stationLocationStatus');
+            const locationName = String(locationInput?.value || '').trim();
+            const stationName = document.getElementById('stationName').value.trim();
 
-            if (!station.station_name || !Number.isFinite(latitude) || !Number.isFinite(longitude)) {
-                showToast('Please enter a valid station name and coordinates.', 'error');
+            locationError?.classList.add('hidden');
+            if (!stationName || !locationName) {
+                if (locationError) {
+                    locationError.textContent = 'Enter the station name and exact location before saving.';
+                    locationError.classList.remove('hidden');
+                }
                 return;
             }
 
@@ -247,34 +359,63 @@ window.openLightbox = function(url) {
             }
 
             try {
-                let result = await window.supabaseClient
-                    .from('incidents')
-                    .insert([station])
-                    .select('*')
-                    .maybeSingle();
+                if (locationStatus) locationStatus.textContent = 'Finding the exact location...';
 
-                if (result.error && /(location_name|address).*schema cache|column.*(location_name|address)/i.test(result.error.message || '')) {
-                    const { location_name, address, ...compatibleRecord } = station;
-                    result = await window.supabaseClient
-                        .from('incidents')
-                        .insert([compatibleRecord])
-                        .select('*')
-                        .maybeSingle();
+                const existingStation = id
+                    ? stationAdminRecords.find(record => String(record.id) === String(id))
+                    : null;
+                const unchangedSavedLocation = existingStation
+                    && String(existingStation.location_name || '').trim().toLowerCase() === locationName.toLowerCase()
+                    && stationCoordinates(existingStation);
+                const geocoded = unchangedSavedLocation
+                    ? { latitude: Number(existingStation.latitude), longitude: Number(existingStation.longitude) }
+                    : await window.geocodeLocationName?.(locationName);
+
+                if (!geocoded || !Number.isFinite(Number(geocoded.latitude)) || !Number.isFinite(Number(geocoded.longitude))) {
+                    throw new Error('Location could not be found. Enter a more complete address, including the barangay, city, and province.');
                 }
+
+                const latitude = Number(geocoded.latitude);
+                const longitude = Number(geocoded.longitude);
+                if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
+                    throw new Error('The location service returned invalid coordinates. No changes were saved.');
+                }
+                if (typeof isPointInPolygon === 'function' && !isPointInPolygon(latitude, longitude)) {
+                    throw new Error('The selected location is outside the supported Iloilo City boundary.');
+                }
+
+                const station = {
+                    station_name: stationName,
+                    station_type: document.getElementById('stationType').value,
+                    phone_number: document.getElementById('stationPhoneNumber').value.trim(),
+                    location_name: locationName,
+                    latitude,
+                    longitude
+                };
+
+                const result = id
+                    ? await window.supabaseClient.from('stations').update(station).eq('id', id).select('*').maybeSingle()
+                    : await window.supabaseClient.from('stations').insert([station]).select('*').maybeSingle();
 
                 const { data, error } = result;
                 if (error) throw error;
+                if (!data) throw new Error(id ? 'The station could not be updated.' : 'The station could not be created.');
 
                 closeStationModal();
                 showToast(id ? 'Station updated successfully.' : 'Station added successfully.', 'success');
                 await loadStationAdminTable();
                 await refreshMapStationsAfterChange();
-                if (window.location.hash === '#stations') {
+                if (window.location.hash === '#agencies') {
                     const filter = document.getElementById('stationTypeFilter');
                     if (filter) filter.dispatchEvent(new Event('change'));
                 }
             } catch (error) {
                 console.error('Error saving station:', error);
+                if (locationError) {
+                    locationError.textContent = error.message || 'Unable to resolve and save this location.';
+                    locationError.classList.remove('hidden');
+                }
+                if (locationStatus) locationStatus.textContent = 'Location was not saved. Your entered information is still in the form.';
                 showToast(error.message || 'Unable to save station.', 'error');
             } finally {
                 if (submitButton) {
@@ -301,20 +442,48 @@ window.openLightbox = function(url) {
             showToast('Station deleted successfully.', 'success');
             await loadStationAdminTable();
             await refreshMapStationsAfterChange();
-            if (window.location.hash === '#stations') {
+            if (window.location.hash === '#agencies') {
                 const filter = document.getElementById('stationTypeFilter');
                 if (filter) filter.dispatchEvent(new Event('change'));
             }
         }
 
-        document.getElementById('stationForm')?.addEventListener('submit', handleStationFormSubmit);
-        document.getElementById('stationTypeFilter')?.addEventListener('change', renderStationAdminRows);
-        document.getElementById('confirmDeleteStationButton')?.addEventListener('click', async () => {
-            if (!stationPendingDelete) return;
-            const station = stationPendingDelete;
-            closeDeleteStationModal();
-            await deleteStation(station);
-        });
+        function bindStationManagementEvents() {
+            const stationForm = document.getElementById('stationForm');
+            const stationTypeFilter = document.getElementById('stationTypeFilter');
+            const confirmDeleteButton = document.getElementById('confirmDeleteStationButton');
+            const locationInput = document.getElementById('stationLocationName');
+
+            if (stationForm && stationForm.dataset.stationEventsBound !== 'true') {
+                stationForm.dataset.stationEventsBound = 'true';
+                stationForm.addEventListener('submit', handleStationFormSubmit);
+            }
+            if (stationTypeFilter && stationTypeFilter.dataset.stationEventsBound !== 'true') {
+                stationTypeFilter.dataset.stationEventsBound = 'true';
+                stationTypeFilter.addEventListener('change', renderStationAdminRows);
+            }
+            if (confirmDeleteButton && confirmDeleteButton.dataset.stationEventsBound !== 'true') {
+                confirmDeleteButton.dataset.stationEventsBound = 'true';
+                confirmDeleteButton.addEventListener('click', async () => {
+                    if (!stationPendingDelete) return;
+                    const station = stationPendingDelete;
+                    closeDeleteStationModal();
+                    await deleteStation(station);
+                });
+            }
+            if (locationInput && locationInput.dataset.stationEventsBound !== 'true') {
+                locationInput.dataset.stationEventsBound = 'true';
+                locationInput.addEventListener('input', () => {
+                    document.getElementById('stationLocationError')?.classList.add('hidden');
+                });
+            }
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', bindStationManagementEvents, { once: true });
+        } else {
+            bindStationManagementEvents();
+        }
 
         const analyticsPresentation = {
             Fire: ['bg-red-500', 'bg-red-50 text-red-700 ring-red-600/20', 'bg-red-50 text-red-600'],
@@ -674,15 +843,50 @@ window.openLightbox = function(url) {
         let allReports = [];
         let refreshTimer = null;
 
-        function getImageUrl(path) {
+        function getReportImageSource(report) {
+            const candidates = [
+                report?.image_url,
+                report?.image_path,
+                report?.photo_url,
+                report?.photo_path,
+                report?.image_storage_path,
+                report?.storage_path,
+                report?.file_path,
+                report?.attachment_url,
+                report?.attachment_path,
+                report?.image,
+                report?.photo
+            ];
+            const candidate = candidates.find(value => {
+                if (value && typeof value === 'object') return value.url || value.path;
+                return String(value || '').trim();
+            });
+            if (candidate && typeof candidate === 'object') return candidate.url || candidate.path || '';
+            return String(candidate || '').trim();
+        }
+
+        function getImageUrl(source) {
+            if (!source) return null;
+            const path = String(source).trim();
             if (!path) return null;
             if (/^https?:\/\//i.test(path)) return path;
-            return `https://zjedyulcrxcttbukbynh.supabase.co/storage/v1/object/public/report-images/${path}`;
+
+            const bucket = 'report-images';
+            const publicPrefix = `/storage/v1/object/public/${bucket}/`;
+            const normalizedPath = path
+                .replace(/^\/+/g, '')
+                .replace(new RegExp(`^storage/v1/object/public/${bucket}/`, 'i'), '')
+                .replace(new RegExp(`^${bucket}/`, 'i'), '');
+            const encodedPath = normalizedPath.split('/').map(segment => encodeURIComponent(segment)).join('/');
+            const baseUrl = typeof SUPABASE_URL !== 'undefined'
+                ? SUPABASE_URL
+                : 'https://zjedyulcrxcttbukbynh.supabase.co';
+            return `${baseUrl}${publicPrefix}${encodedPath}`;
         }
 
         function normalizeReportStatus(status) {
             const value = String(status || '').toLowerCase().trim();
-            if (value.includes('respond')) return 'RESPONDING';
+            if (value.includes('respond') || value.includes('assign')) return 'RESPONDING';
             if (value.includes('resolve')) return 'RESOLVED';
             if (value.includes('cancel')) return 'CANCELLED';
             return 'ACTIVE';
@@ -704,6 +908,27 @@ window.openLightbox = function(url) {
             return Number.isNaN(date.getTime()) ? null : date;
         }
 
+        function getReportDateKey(report) {
+            const date = getReportDate(report);
+            if (!date) return '';
+            const parts = new Intl.DateTimeFormat('en-US', {
+                year: 'numeric', month: '2-digit', day: '2-digit',
+                timeZone: window.SAFEZONE_TIME_ZONE || 'Asia/Manila'
+            }).formatToParts(date).reduce((result, part) => {
+                if (part.type !== 'literal') result[part.type] = part.value;
+                return result;
+            }, {});
+            return `${parts.year}-${parts.month}-${parts.day}`;
+        }
+
+        function shiftDateKey(dateKey, offset) {
+            const [year, month, day] = String(dateKey).split('-').map(Number);
+            if (![year, month, day].every(Number.isFinite)) return '';
+            const date = new Date(Date.UTC(year, month - 1, day));
+            date.setUTCDate(date.getUTCDate() + offset);
+            return date.toISOString().slice(0, 10);
+        }
+
         function renderReports() {
             const output = document.getElementById('output');
             const count = document.getElementById('recordCount');
@@ -713,22 +938,47 @@ window.openLightbox = function(url) {
             const statusFilter = document.getElementById('statusFilter')?.value || 'all';
             const typeFilter = document.getElementById('typeFilter')?.value || 'all';
             const search = String(document.getElementById('searchInput')?.value || '').trim().toLowerCase();
-            const now = new Date();
-            let start = null;
-            if (dateFilter === 'today') { start = new Date(now); start.setHours(0, 0, 0, 0); }
-            if (dateFilter === 'week') { start = new Date(now); start.setDate(start.getDate() - 6); start.setHours(0, 0, 0, 0); }
-            if (dateFilter === 'month') { start = new Date(now); start.setDate(start.getDate() - 29); start.setHours(0, 0, 0, 0); }
+            const todayKey = getReportDateKey({ created_at: new Date().toISOString() });
+            let startDateKey = '';
+            let endDateKey = '';
+            if (dateFilter === 'today') {
+                startDateKey = todayKey;
+                endDateKey = todayKey;
+            } else if (dateFilter === 'week') {
+                startDateKey = shiftDateKey(todayKey, -6);
+                endDateKey = todayKey;
+            } else if (dateFilter === 'month') {
+                startDateKey = shiftDateKey(todayKey, -29);
+                endDateKey = todayKey;
+            } else if (dateFilter === 'custom') {
+                startDateKey = document.getElementById('dateFromFilter')?.value || '';
+                endDateKey = document.getElementById('dateToFilter')?.value || '';
+            }
+
+            const dateRangeIsInvalid = Boolean(startDateKey && endDateKey && startDateKey > endDateKey);
+            const dateHint = document.getElementById('dateFilterHint');
+            if (dateHint) {
+                dateHint.textContent = dateRangeIsInvalid
+                    ? 'The start date must be before the end date.'
+                    : dateFilter === 'custom'
+                        ? 'Reports received between From and To, inclusive.'
+                        : 'Uses the report received date.';
+                dateHint.classList.toggle('text-red-600', dateRangeIsInvalid);
+                dateHint.classList.toggle('text-slate-500', !dateRangeIsInvalid);
+            }
 
             const filtered = allReports.filter(report => {
-                const date = getReportDate(report);
-                if (start && (!date || date < start)) return false;
+                const reportDateKey = getReportDateKey(report);
+                if (dateRangeIsInvalid) return false;
+                if (startDateKey && (!reportDateKey || reportDateKey < startDateKey)) return false;
+                if (endDateKey && (!reportDateKey || reportDateKey > endDateKey)) return false;
                 if (statusFilter !== 'all' && normalizeReportStatus(report.status) !== statusFilter) return false;
                 if (typeFilter !== 'all') {
                     const category = analyticsCategory(report.category);
-                    if (category !== typeFilter) return false;
+                    if (category.toLowerCase() !== typeFilter.toLowerCase()) return false;
                 }
                 if (search) {
-                    const haystack = `${report.description || ''} ${report.category || ''} ${report.location || ''} ${report.address || ''}`.toLowerCase();
+                    const haystack = `${report.description || ''} ${report.category || ''} ${report.location_name || ''} ${report.location || ''} ${report.address || ''}`.toLowerCase();
                     if (!haystack.includes(search)) return false;
                 }
                 return true;
@@ -736,7 +986,7 @@ window.openLightbox = function(url) {
 
             if (count) count.textContent = `${filtered.length} ${filtered.length === 1 ? 'report' : 'reports'}`;
             if (!filtered.length) {
-                output.innerHTML = '<div class="p-8 text-center text-sm text-slate-500">No reports found.</div>';
+                output.innerHTML = '<div class="p-8 text-center text-sm text-slate-500">No reports match the selected filters.</div>';
                 return;
             }
 
@@ -744,7 +994,7 @@ window.openLightbox = function(url) {
                 const date = getReportDate(report);
                 const category = analyticsCategory(report.category);
                 const presentation = analyticsPresentation[category] || analyticsPresentation.Other;
-                const image = getImageUrl(report.image_url || report.image || report.photo_url);
+                const image = getImageUrl(getReportImageSource(report));
                 return `<article class="p-4 cursor-pointer transition hover:bg-slate-50" data-report-index="${index}" role="button" tabindex="0">
                     <div class="flex items-start justify-between gap-3">
                         <div class="min-w-0">
@@ -803,6 +1053,67 @@ window.openLightbox = function(url) {
             renderReports();
         }
 
+        function updateCustomDateRangeVisibility() {
+            const dateFilter = document.getElementById('dateFilter');
+            const dateRange = document.getElementById('customDateRange');
+            const isCustom = dateFilter?.value === 'custom';
+            dateRange?.classList.toggle('hidden', !isCustom);
+        }
+
+        function bindReportFilters() {
+            const controls = ['dateFilter', 'dateFromFilter', 'dateToFilter', 'statusFilter', 'typeFilter'];
+            controls.forEach(id => {
+                const element = document.getElementById(id);
+                if (!element || element.dataset.reportFilterBound === 'true') return;
+                element.dataset.reportFilterBound = 'true';
+                element.addEventListener('change', () => {
+                    if (id === 'dateFilter') updateCustomDateRangeVisibility();
+                    renderReports();
+                });
+            });
+
+            const searchInput = document.getElementById('searchInput');
+            if (searchInput && searchInput.dataset.reportFilterBound !== 'true') {
+                searchInput.dataset.reportFilterBound = 'true';
+                searchInput.addEventListener('input', renderReports);
+            }
+            updateCustomDateRangeVisibility();
+        }
+
+        let reportRecordsChannel = null;
+        function subscribeToReportRecordChanges() {
+            if (reportRecordsChannel || !window.supabaseClient?.channel) return;
+            reportRecordsChannel = window.supabaseClient
+                .channel('reports-page-updates')
+                .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'incidents' }, payload => {
+                    const incoming = payload.new;
+                    if (!incoming?.id) return;
+                    allReports = [incoming, ...allReports.filter(report => String(report.id) !== String(incoming.id))];
+                    renderReports();
+                })
+                .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'incidents' }, payload => {
+                    const incoming = payload.new;
+                    if (!incoming?.id) return;
+                    const exists = allReports.some(report => String(report.id) === String(incoming.id));
+                    allReports = exists
+                        ? allReports.map(report => String(report.id) === String(incoming.id) ? incoming : report)
+                        : [incoming, ...allReports];
+                    renderReports();
+                })
+                .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'incidents' }, payload => {
+                    const removedId = payload.old?.id;
+                    allReports = allReports.filter(report => String(report.id) !== String(removedId));
+                    renderReports();
+                })
+                .subscribe(status => console.log('[Reports] Realtime status:', status));
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', bindReportFilters, { once: true });
+        } else {
+            bindReportFilters();
+        }
+        subscribeToReportRecordChanges();
         window.loadReportRecords = loadReportRecords;
 
         let _createReportMap = null;
@@ -1058,7 +1369,7 @@ window.openLightbox = function(url) {
                 CANCELLED: 'bg-slate-100 text-slate-700'
             };
             const deviceId = report.device_id || report.deviceId || report.reporter_device_id || '-';
-            const image = getImageUrl(report.image_url || report.image || report.photo_url);
+            const image = getImageUrl(getReportImageSource(report));
             const latitude = Number(report.latitude ?? report.lat);
             const longitude = Number(report.longitude ?? report.long ?? report.longtitude);
             const location = await resolveReportAddress(report);
@@ -1071,6 +1382,11 @@ window.openLightbox = function(url) {
                     <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Status</dt><dd class="mt-1"><span class="rounded-full px-2 py-0.5 text-xs font-semibold ${statusStyles[status] || statusStyles.ACTIVE}">${escapeHtml(status.charAt(0) + status.slice(1).toLowerCase())}</span></dd></div>
                     <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Reporter Device ID</dt><dd class="mt-1 break-words text-sm text-slate-800">${escapeHtml(deviceId)}</dd></div>
                     <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 sm:col-span-2"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Description</dt><dd class="mt-2 whitespace-pre-wrap text-sm leading-6 text-slate-800">${escapeHtml(report.description || 'No description provided')}</dd></div>
+                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 sm:col-span-2"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Attached Image</dt><dd class="mt-2">
+                        ${image
+                            ? `<button type="button" data-report-image-preview data-preview-src="${escapeHtml(image)}" class="block w-full max-w-xl overflow-hidden rounded-lg border border-slate-200 bg-slate-100 text-left"><img src="${escapeHtml(image)}" alt="Attached report image" class="report-modal-image" onerror="this.classList.add('hidden'); this.parentElement.querySelector('[data-image-fallback]').classList.remove('hidden')"><span data-image-fallback class="hidden p-4 text-sm text-slate-500">The attached image could not be loaded.</span><span class="block border-t border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-500">Click image to enlarge</span></button>`
+                            : '<div class="rounded-lg border border-dashed border-slate-300 bg-white p-4 text-sm text-slate-500">No image attached to this report.</div>'}
+                    </dd></div>
                     <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 sm:col-span-2"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Location Information</dt><dd class="mt-2 space-y-2 text-sm text-slate-800">
                             <div><span class="block text-xs font-semibold text-slate-500">Location Name</span><span class="mt-1 block break-words font-medium text-slate-800" id="reportLocationName">${escapeHtml(location)}</span></div>
                             <div class="flex flex-wrap gap-2" id="reportLocationCoords">
@@ -1083,6 +1399,12 @@ window.openLightbox = function(url) {
             modal.classList.remove('hidden');
             modal.classList.add('flex');
             document.body.style.overflow = 'hidden';
+
+            content.querySelector('[data-report-image-preview]')?.addEventListener('click', event => {
+                event.preventDefault();
+                const source = event.currentTarget.dataset.previewSrc;
+                if (source) window.openLightbox(source);
+            });
 
             const nameElement = document.getElementById('reportLocationName');
             const coordsElement = document.getElementById('reportLocationCoords');

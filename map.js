@@ -1,13 +1,17 @@
 const ILOILO_CITY_POLYGON = [
-    [10.681785655878944, 122.49474249009371],
-    [10.694886448077998, 122.49859467332405],
-    [10.73921342221657, 122.51279715388304],
-    [10.760570904305848, 122.54115700985388],
+    // Extended lower boundary, kept in the exact order supplied.
+    [10.67979804442259, 122.48128285897558],
+    [10.67465108955533, 122.50691597129897],
+    [10.679048596766622, 122.55725269739914],
+    [10.698613308442365, 122.60211377188878],
+    [10.727930660503974, 122.6051605520083],
+    [10.767630805320705, 122.6143492904407],
+    // Existing upper/western boundary preserved.
     [10.78341690543084, 122.56550180260652],
-    [10.76085574961492, 122.59561258959526],
-    [10.736986291533862, 122.59902560515846],
-    [10.720655712205213, 122.60094906731678],
-    [10.686816359886635, 122.5814726847861]
+    [10.760570904305848, 122.54115700985388],
+    [10.73921342221657, 122.51279715388304],
+    [10.694886448077998, 122.49859467332405],
+    [10.681785655878944, 122.49474249009371]
 ];
 
 let map = null;
@@ -19,6 +23,9 @@ let callerLocationChannel = null;
 const pendingRealtimeIncomingAlerts = new Map();
 let selectedNotificationId = null;
 let notificationFilter = 'All';
+let notificationPanelOpen = false;
+const incomingReportQueue = [];
+let activeIncomingReportId = null;
 if (!window.allIncidents) window.allIncidents = [];
 
 function getCurrentAdminInfo() {
@@ -79,6 +86,17 @@ function isPointInPolygon(lat, lng) {
         const lat_j = ILOILO_CITY_POLYGON[j][0];
         const lng_i = ILOILO_CITY_POLYGON[i][1];
         const lng_j = ILOILO_CITY_POLYGON[j][1];
+
+        // Treat points on the actual boundary as valid locations. This is
+        // important for exact supplied boundary coordinates and map pins.
+        const cross = (ptLng - lng_i) * (lat_j - lat_i) - (ptLat - lat_i) * (lng_j - lng_i);
+        const onSegment = Math.abs(cross) < 1e-12
+            && ptLng >= Math.min(lng_i, lng_j) - 1e-12
+            && ptLng <= Math.max(lng_i, lng_j) + 1e-12
+            && ptLat >= Math.min(lat_i, lat_j) - 1e-12
+            && ptLat <= Math.max(lat_i, lat_j) + 1e-12;
+        if (onSegment) return true;
+
         if (((lat_i > ptLat) !== (lat_j > ptLat)) && (ptLng < (lng_j - lng_i) * (ptLat - lat_i) / (lat_j - lat_i) + lng_i)) {
             inside = !inside;
         }
@@ -105,10 +123,7 @@ function initializeMap() {
         map = L.map('map', {
             minZoom: 13,
             maxZoom: 18,
-            maxBounds: L.latLngBounds(
-                [10.6500, 122.4700],
-                [10.8100, 122.6300]
-            ),
+            maxBounds: L.latLngBounds(ILOILO_CITY_POLYGON),
             maxBoundsViscosity: 0.8
         }).setView([10.7202, 122.5525], 13);
         window._mapInitialized = true;
@@ -618,36 +633,63 @@ function closeCategoryReports() {
 }
 
 function showNewReportToast(report) {
-    const slots = Array.from(document.querySelectorAll('.new-report-toast-slot'));
-    if (!slots.length) return;
+    const reportId = String(report?.id || '');
+    if (!reportId || activeIncomingReportId === reportId || incomingReportQueue.some(item => String(item?.id) === reportId)) return;
+    incomingReportQueue.push(report);
+    displayNextNewReportToast();
+}
 
-    const category = report.category ? report.category.toUpperCase() : 'EMERGENCY';
-    const desc = report.description ? `: ${report.description}` : '';
+function displayNextNewReportToast() {
+    if (activeIncomingReportId || !incomingReportQueue.length) return;
+    const targetSlot = document.querySelector('.new-report-toast-slot');
+    if (!targetSlot) return;
+
+    const report = incomingReportQueue.shift();
+    const reportId = String(report?.id || '');
+    if (!reportId) {
+        displayNextNewReportToast();
+        return;
+    }
+    activeIncomingReportId = reportId;
+
+    const category = report.category ? String(report.category).toUpperCase() : 'EMERGENCY';
+    const desc = report.description ? `: ${escapeMapHtml(String(report.description))}` : '';
     const rawTime = report.created_at ? parseReportTimestamp(report.created_at) : new Date();
     const time = rawTime && !Number.isNaN(rawTime.getTime())
         ? new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: window.SAFEZONE_TIME_ZONE || 'Asia/Manila' }).format(rawTime)
         : new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: window.SAFEZONE_TIME_ZONE || 'Asia/Manila' }).format(new Date());
-    const html = `<strong>${category}</strong>${desc}<br><span style="opacity:.85">${time}</span>`;
-
-    let targetSlot = slots.find(slot => slot.classList.contains('hidden'));
-    if (!targetSlot) {
-        targetSlot = slots[0];
-        targetSlot.classList.add('hidden');
-        targetSlot.dataset.active = 'false';
-    }
+    const location = getNotificationLocation(report) || 'Location unavailable';
+    const html = `<strong>${escapeMapHtml(category)}</strong>${desc}<br><span style="opacity:.9">${escapeMapHtml(location)}</span><br><span style="opacity:.75">${escapeMapHtml(time)}</span>`;
 
     const text = targetSlot.querySelector('.toast-text');
-    if (!text) return;
+    if (!text) {
+        activeIncomingReportId = null;
+        displayNextNewReportToast();
+        return;
+    }
 
     text.innerHTML = html;
     targetSlot.classList.remove('hidden');
     targetSlot.dataset.active = 'true';
+    targetSlot.dataset.reportId = String(report.id || '');
+    targetSlot.setAttribute('role', 'button');
+    targetSlot.setAttribute('tabindex', '0');
+    targetSlot.setAttribute('aria-label', `Open ${category} emergency report`);
+    targetSlot.onclick = () => handleNotificationClick(null, report.id);
+    targetSlot.onkeydown = event => {
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            handleNotificationClick(null, report.id);
+        }
+    };
 
     clearTimeout(targetSlot._timeout);
     targetSlot._timeout = setTimeout(() => {
         if (targetSlot.dataset.active === 'true') {
             targetSlot.classList.add('hidden');
             targetSlot.dataset.active = 'false';
+            activeIncomingReportId = null;
+            displayNextNewReportToast();
         }
     }, 3000);
 }
@@ -1081,6 +1123,10 @@ function getNotificationLocation(report) {
     const savedAddress = report?.address || report?.location;
     if (savedAddress && String(savedAddress).trim()) return String(savedAddress).trim();
 
+    const lat = Number(report?.latitude ?? report?.lat);
+    const lng = Number(report?.longitude ?? report?.long ?? report?.longtitude);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) return `${lat.toFixed(6)}, ${lng.toFixed(6)}`;
+
     return '';
 }
 
@@ -1094,8 +1140,35 @@ function formatNotificationTimestamp(report) {
     return `${dateLabel} ${timeLabel}`;
 }
 
+function updateNotificationToggle() {
+    const toggle = document.getElementById('notificationToggle');
+    const countEl = document.getElementById('notificationCount');
+    if (!toggle && !countEl) return;
+
+    const activeCount = Array.isArray(window.allIncidents)
+        ? window.allIncidents.filter(report => !['RESOLVED', 'CANCELLED'].includes(normalizeNotificationStatus(report?.status))).length
+        : 0;
+    if (countEl) countEl.textContent = String(activeCount);
+    if (toggle) {
+        toggle.setAttribute('aria-expanded', notificationPanelOpen ? 'true' : 'false');
+        toggle.classList.toggle('ring-2', notificationPanelOpen);
+        toggle.classList.toggle('ring-blue-300', notificationPanelOpen);
+    }
+}
+
+function toggleNotificationPanel(force) {
+    const panel = document.getElementById('notificationPanel');
+    if (!panel) return;
+
+    notificationPanelOpen = typeof force === 'boolean' ? force : !notificationPanelOpen;
+    panel.classList.toggle('hidden', !notificationPanelOpen);
+    updateNotificationToggle();
+    if (notificationPanelOpen) renderNotificationPanel();
+}
+
 function renderNotificationPanel() {
     const listEl = document.getElementById('notificationList');
+    updateNotificationToggle();
     if (!listEl) return;
 
     const seen = new Set();
@@ -1582,9 +1655,9 @@ window.supabaseClient
         if (!lat || !lng || !isPointInPolygon(lat, lng)) return;
 
         if (!window.allIncidents) window.allIncidents = [];
-        if (!window.allIncidents.find(n => String(n.id) === String(payload.new.id))) {
-            window.allIncidents.unshift(payload.new);
-        }
+        const alreadyKnown = window.allIncidents.some(n => String(n.id) === String(payload.new.id));
+        if (alreadyKnown) return;
+        window.allIncidents.unshift(payload.new);
 
         const markerAdded = addIncidentMarker(payload.new);
         renderNotificationPanel();
@@ -1660,6 +1733,7 @@ window.selectNotification = selectNotification;
 window.handleActiveNotificationClick = handleActiveNotificationClick;
 window.openNotificationDetails = openNotificationDetails;
 window.closeNotificationDetailsModal = closeNotificationDetailsModal;
+window.toggleNotificationPanel = toggleNotificationPanel;
 window.loadReports = loadReports;
 window.addIncidentMarker = addIncidentMarker;
 window.markAsResolved = markAsResolved;
@@ -1749,6 +1823,7 @@ function handleNotificationClick(event, id) {
     selectedNotificationId = String(id);
     renderNotificationPanel();
     focusReportOnMap(id, report);
+    openNotificationDetailsModal(report);
 }
 
 // New code starts here

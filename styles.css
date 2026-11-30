@@ -40,13 +40,49 @@ main section, main aside, main [class*="rounded-xl"], main [class*="rounded-lg"]
 .sidebar-backdrop { display: none; }
 .sidebar-collapse-button { width: 40px; height: 40px; border-radius: 8px; border: 1px solid rgba(255,255,255,.18); background: rgba(255,255,255,.08); color: white; }
 
+/* Calm live indicator for the idle call-monitoring state. */
+.safezone-call-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .55rem;
+  min-height: 2rem;
+  color: #F8FAFC;
+}
+.safezone-call-status p {
+  margin: 0;
+  color: #F8FAFC;
+  font-size: .8125rem;
+  font-weight: 600;
+  letter-spacing: .01em;
+}
+.safezone-call-status-dot {
+  width: .5rem;
+  height: .5rem;
+  flex: 0 0 .5rem;
+  border-radius: 9999px;
+  background: #4ADE80;
+  box-shadow: 0 0 0 3px rgba(74, 222, 128, .14);
+  animation: safezone-call-status-pulse 2.4s ease-in-out infinite;
+}
+@keyframes safezone-call-status-pulse {
+  0%, 100% { opacity: .72; box-shadow: 0 0 0 3px rgba(74, 222, 128, .12); }
+  50% { opacity: 1; box-shadow: 0 0 0 5px rgba(74, 222, 128, .04); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .safezone-call-status-dot { animation: none; }
+}
+
 /* Maps and live monitoring */
-#view-map-monitoring { max-width: none; }
-#view-map-monitoring > div:first-child { min-height: 52px; align-items: center; }
+#view-map-monitoring { max-width: none; height: calc(100vh - 3.5rem); min-height: 560px; }
+#view-map-monitoring .map-monitoring-shell { height: 100%; min-height: 560px; }
 #map { border: 1px solid var(--safezone-border); border-radius: 8px; background: #EDF2F7; }
 .notification-card { border: 1px solid var(--safezone-border) !important; border-radius: 8px !important; background: white !important; box-shadow: none !important; }
 .notification-card.selected { border-color: #93B4D6 !important; background: #EFF6FF !important; box-shadow: none !important; }
 #mapLegendPanel, #view-map-monitoring [class*="absolute"] button { box-shadow: none !important; }
+#notificationPanel { box-shadow: 0 16px 40px rgba(15, 23, 42, .20) !important; }
+.new-report-toast-slot { cursor: pointer; pointer-events: auto; }
+.report-modal-image { display: block; width: auto; max-width: 100%; height: auto; max-height: 220px; margin: 0 auto; object-fit: contain; }
 
 /* Tables, status and controls */
 table { border-collapse: separate; border-spacing: 0; }
@@ -76,15 +112,16 @@ body.auth-page::before { background: transparent; backdrop-filter: none; }
   .app-topbar { display:flex; position:fixed; inset:0 0 auto 0; height:56px; z-index:880; align-items:center; gap:12px; padding:8px 16px; border-bottom:1px solid var(--safezone-border); background:white; }
   .app-topbar button { display:inline-flex; align-items:center; justify-content:center; width:40px;height:40px;border:1px solid var(--safezone-border);border-radius:8px;background:white;color:var(--safezone-navy); }
   .app-topbar span { font-size:14px;font-weight:700;color:var(--safezone-navy); }
-  #view-map-monitoring > div:last-child { height:auto !important; min-height:680px; }
+  #view-map-monitoring { height: calc(100vh - 6rem); min-height: 560px; }
+  #view-map-monitoring .map-monitoring-shell { height: 100% !important; min-height: 560px; }
 }
 
 @media (max-width: 640px) {
   main { padding:64px 10px 16px !important; }
   #view-map-monitoring > div:first-child { margin-bottom:8px; }
   #view-map-monitoring h1 { font-size:22px !important; }
-  #view-map-monitoring aside { width:100% !important; }
-  #view-map-monitoring > div:last-child { min-height:760px; }
+  #view-map-monitoring .map-monitoring-shell { min-height: 560px; }
+  #notificationPanel { top: 4.25rem; right: .75rem; width: min(380px, calc(100% - 1.5rem)); max-height: calc(100% - 5rem); }
   table th, table td { padding-left:12px !important; padding-right:12px !important; }
   .auth-shell { grid-template-columns:1fr; }
   .auth-brand-panel { min-height:190px; padding:24px; }
