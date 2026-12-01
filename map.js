@@ -1587,7 +1587,7 @@ async function markAsCancelled(incidentId) {
             const { data } = await window.supabaseClient
                 .from('admins')
                 .select('fullname')
-                .eq('id', adminId)
+                               .eq('id', adminId)
                 .single();
             adminName = data?.fullname || null;
         }
@@ -1855,3 +1855,6 @@ async function refreshReportPopupAddress(report, marker) {
 }
 
 // New code ends here
+
+window.isPointInPolygon = isPointInPolygon;
+window.ILOILO_CITY_POLYGON = ILOILO_CITY_POLYGON;

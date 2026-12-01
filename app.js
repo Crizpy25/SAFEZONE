@@ -60,6 +60,8 @@ window.openLightbox = function(url) {
         }
 
         let stationAdminRecords = [];
+        let stationAdminFetchSequence = 0;
+        const stationAdminDeletedIds = new Set();
 
         function stationAdminEscape(value) {
             return String(value ?? '').replace(/[&<>"']/g, character => ({
@@ -250,28 +252,45 @@ window.openLightbox = function(url) {
             const status = document.getElementById('stationAdminStatus');
             const filter = document.getElementById('stationTypeFilter');
             if (!rows || !status) return;
+
+            const requestSequence = ++stationAdminFetchSequence;
+
             if (!window.supabaseClient) {
-                status.textContent = 'Supabase is not available.';
+                if (requestSequence === stationAdminFetchSequence) {
+                    status.textContent = 'Supabase is not available.';
+                }
                 return;
             }
 
             status.textContent = 'Loading stations...';
-            const { data, error } = await window.supabaseClient
-                .from('stations')
-                .select('*')
-                .order('station_type')
-                .order('station_name');
+            rows.innerHTML = '<tr><td colspan="7" class="px-4 py-10 text-center text-sm text-slate-500">Loading stations...</td></tr>';
 
-            if (error) {
-                console.error('Error loading station management records:', error);
+            try {
+                const { data, error } = await window.supabaseClient
+                    .from('stations')
+                    .select('*')
+                    .order('station_type')
+                    .order('station_name');
+
+                if (requestSequence !== stationAdminFetchSequence) return;
+
+                if (error) {
+                    console.error('Error loading station management records:', error);
+                    status.textContent = 'Unable to load stations.';
+                    rows.innerHTML = `<tr><td colspan="7" class="px-4 py-10 text-center text-sm text-red-500">${stationAdminEscape(error.message)}</td></tr>`;
+                    return;
+                }
+
+                stationAdminRecords = (Array.isArray(data) ? data : [])
+                    .filter(station => !stationAdminDeletedIds.has(String(station.id)));
+                if (filter) filter.value = filter.value || 'all';
+                renderStationAdminRows();
+            } catch (error) {
+                if (requestSequence !== stationAdminFetchSequence) return;
+                console.error('Exception loading station management records:', error);
                 status.textContent = 'Unable to load stations.';
-                rows.innerHTML = `<tr><td colspan="7" class="px-4 py-10 text-center text-sm text-red-500">${stationAdminEscape(error.message)}</td></tr>`;
-                return;
+                rows.innerHTML = `<tr><td colspan="7" class="px-4 py-10 text-center text-sm text-red-500">${stationAdminEscape(error?.message || error)}</td></tr>`;
             }
-
-            stationAdminRecords = Array.isArray(data) ? data : [];
-            if (filter) filter.value = filter.value || 'all';
-            renderStationAdminRows();
         }
 
         function openStationModal(station = null) {
@@ -285,14 +304,33 @@ window.openLightbox = function(url) {
             document.getElementById('stationPhoneNumber').value = station?.phone_number || '';
             document.getElementById('stationLocationName').value = station?.location_name || '';
             document.getElementById('stationLocationError').classList.add('hidden');
+            closeStationLocationSearchSuggestions();
+
+            const coordinates = stationCoordinates(station);
+            stationSelectedLatLng = coordinates
+                ? { lat: coordinates.latitude, lng: coordinates.longitude }
+                : null;
+
+            document.getElementById('stationCoordinatesDisplay').textContent = coordinates
+                ? `Latitude ${coordinates.latitude.toFixed(6)}, Longitude ${coordinates.longitude.toFixed(6)}`
+                : 'Coordinates: not selected';
             document.getElementById('stationLocationStatus').textContent = station?.location_name
-                ? 'Saved location name loaded. Coordinates will be preserved unless the location is changed.'
-                : 'Enter the station\'s complete address. SAFEZONE will generate the coordinates.';
+                ? 'Saved location name loaded. Move the pin or search to change the location.'
+                : 'Search for a location or click and drag the map pin.';
             document.getElementById('stationModalTitle').textContent = station ? 'Edit Station' : 'Add Station';
             document.getElementById('stationSubmitButton').textContent = station ? 'Save Changes' : 'Save Station';
             modal.classList.remove('hidden');
             modal.classList.add('flex');
-            document.getElementById('stationName').focus();
+
+            window.setTimeout(() => {
+                initializeStationLocationMap(
+                    coordinates?.latitude || 10.7202,
+                    coordinates?.longitude || 122.5525,
+                    coordinates ? 16 : 14
+                );
+                updateStationLocationValidity();
+                document.getElementById('stationName').focus();
+            }, 60);
         }
 
         function closeStationModal() {
@@ -302,16 +340,36 @@ window.openLightbox = function(url) {
                 modal.classList.add('hidden');
                 modal.classList.remove('flex');
             }
+            if (stationLocationMap) {
+                stationLocationMap.remove();
+                stationLocationMap = null;
+                stationLocationMarker = null;
+            }
+            stationSelectedLatLng = null;
+            closeStationLocationSearchSuggestions();
             if (form) form.reset();
         }
 
         let stationPendingDelete = null;
+        let stationDeleteInProgress = false;
 
         function openDeleteStationModal(station) {
             stationPendingDelete = station;
+            stationDeleteInProgress = false;
             const modal = document.getElementById('deleteStationModal');
             const message = document.getElementById('deleteStationMessage');
+            const error = document.getElementById('deleteStationError');
+            const confirmButton = document.getElementById('confirmDeleteStationButton');
             if (!modal || !message) return;
+
+            if (error) {
+                error.textContent = '';
+                error.classList.add('hidden');
+            }
+            if (confirmButton) {
+                confirmButton.disabled = false;
+                confirmButton.textContent = 'Delete Station';
+            }
 
             const stationType = stationTypeLabel(station.station_type);
             message.textContent = `Are you sure you want to delete the ${stationType.toLowerCase()} station "${station.station_name}"? This action cannot be undone.`;
@@ -319,7 +377,8 @@ window.openLightbox = function(url) {
             modal.classList.add('flex');
         }
 
-        function closeDeleteStationModal() {
+        function closeDeleteStationModal(force = false) {
+            if (stationDeleteInProgress && !force) return;
             const modal = document.getElementById('deleteStationModal');
             if (modal) {
                 modal.classList.add('hidden');
@@ -353,35 +412,54 @@ window.openLightbox = function(url) {
                 return;
             }
 
+            if (!updateStationLocationValidity()) {
+                if (locationError) {
+                    locationError.textContent = 'Invalid location. Please select a location within the allowed area.';
+                    locationError.classList.remove('hidden');
+                }
+                if (submitButton) submitButton.disabled = true;
+                return;
+            }
+
             if (submitButton) {
                 submitButton.disabled = true;
                 submitButton.textContent = 'Saving...';
             }
 
             try {
-                if (locationStatus) locationStatus.textContent = 'Finding the exact location...';
+                if (locationStatus) locationStatus.textContent = 'Saving selected location...';
 
                 const existingStation = id
                     ? stationAdminRecords.find(record => String(record.id) === String(id))
                     : null;
-                const unchangedSavedLocation = existingStation
-                    && String(existingStation.location_name || '').trim().toLowerCase() === locationName.toLowerCase()
-                    && stationCoordinates(existingStation);
-                const geocoded = unchangedSavedLocation
-                    ? { latitude: Number(existingStation.latitude), longitude: Number(existingStation.longitude) }
-                    : await window.geocodeLocationName?.(locationName);
 
-                if (!geocoded || !Number.isFinite(Number(geocoded.latitude)) || !Number.isFinite(Number(geocoded.longitude))) {
-                    throw new Error('Location could not be found. Enter a more complete address, including the barangay, city, and province.');
+                let latitude;
+                let longitude;
+
+                if (stationSelectedLatLng
+                    && Number.isFinite(Number(stationSelectedLatLng.lat))
+                    && Number.isFinite(Number(stationSelectedLatLng.lng))) {
+                    latitude = Number(stationSelectedLatLng.lat);
+                    longitude = Number(stationSelectedLatLng.lng);
+                } else {
+                    const unchangedSavedLocation = existingStation
+                        && String(existingStation.location_name || '').trim().toLowerCase() === locationName.toLowerCase()
+                        && stationCoordinates(existingStation);
+                    const geocoded = unchangedSavedLocation
+                        ? { latitude: Number(existingStation.latitude), longitude: Number(existingStation.longitude) }
+                        : await window.geocodeLocationName?.(locationName);
+
+                    if (!geocoded || !Number.isFinite(Number(geocoded.latitude)) || !Number.isFinite(Number(geocoded.longitude))) {
+                        throw new Error('Select the location on the map or enter an address that can be found.');
+                    }
+                    latitude = Number(geocoded.latitude);
+                    longitude = Number(geocoded.longitude);
                 }
 
-                const latitude = Number(geocoded.latitude);
-                const longitude = Number(geocoded.longitude);
-                if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
-                    throw new Error('The location service returned invalid coordinates. No changes were saved.');
-                }
-                if (typeof isPointInPolygon === 'function' && !isPointInPolygon(latitude, longitude)) {
-                    throw new Error('The selected location is outside the supported Iloilo City boundary.');
+                if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180
+                    || typeof window.isPointInPolygon !== 'function'
+                    || !window.isPointInPolygon(latitude, longitude)) {
+                    throw new Error('Invalid location. Please select a location within the allowed area.');
                 }
 
                 const station = {
@@ -402,6 +480,19 @@ window.openLightbox = function(url) {
                 if (!data) throw new Error(id ? 'The station could not be updated.' : 'The station could not be created.');
 
                 closeStationModal();
+                const savedStationId = String(data.id);
+                stationAdminDeletedIds.delete(savedStationId);
+                const existingIndex = stationAdminRecords.findIndex(record => String(record.id) === savedStationId);
+                if (existingIndex >= 0) {
+                    stationAdminRecords[existingIndex] = data;
+                } else {
+                    stationAdminRecords.push(data);
+                }
+                stationAdminRecords.sort((a, b) => {
+                    const typeComparison = String(a.station_type || '').localeCompare(String(b.station_type || ''));
+                    return typeComparison || String(a.station_name || '').localeCompare(String(b.station_name || ''));
+                });
+                renderStationAdminRows();
                 showToast(id ? 'Station updated successfully.' : 'Station added successfully.', 'success');
                 await loadStationAdminTable();
                 await refreshMapStationsAfterChange();
@@ -419,32 +510,82 @@ window.openLightbox = function(url) {
                 showToast(error.message || 'Unable to save station.', 'error');
             } finally {
                 if (submitButton) {
-                    submitButton.disabled = false;
+                    submitButton.disabled = !updateStationLocationValidity();
                     submitButton.textContent = id ? 'Save Changes' : 'Save Station';
                 }
             }
         }
 
         async function deleteStation(station) {
-            if (!station) return;
+            if (!station || stationDeleteInProgress) return false;
 
-            const { error } = await window.supabaseClient
-                .from('stations')
-                .delete()
-                .eq('id', station.id);
-
-            if (error) {
-                console.error('Error deleting station:', error);
-                showToast(error.message || 'Unable to delete station.', 'error');
-                return;
+            const stationId = station?.id;
+            if (stationId === null || stationId === undefined || String(stationId).trim() === '') {
+                const error = 'This station is missing a valid ID and cannot be deleted.';
+                const message = document.getElementById('deleteStationError');
+                if (message) {
+                    message.textContent = error;
+                    message.classList.remove('hidden');
+                }
+                showToast(error, 'error');
+                return false;
             }
 
-            showToast('Station deleted successfully.', 'success');
-            await loadStationAdminTable();
-            await refreshMapStationsAfterChange();
-            if (window.location.hash === '#agencies') {
-                const filter = document.getElementById('stationTypeFilter');
-                if (filter) filter.dispatchEvent(new Event('change'));
+            const confirmButton = document.getElementById('confirmDeleteStationButton');
+            const errorMessage = document.getElementById('deleteStationError');
+            stationDeleteInProgress = true;
+            if (confirmButton) {
+                confirmButton.disabled = true;
+                confirmButton.textContent = 'Deleting...';
+            }
+            if (errorMessage) {
+                errorMessage.textContent = '';
+                errorMessage.classList.add('hidden');
+            }
+
+            try {
+                if (!window.supabaseClient) throw new Error('Supabase is unavailable.');
+
+                const { data, error } = await window.supabaseClient
+                    .from('stations')
+                    .delete()
+                    .eq('id', stationId)
+                    .select('id');
+
+                if (error) throw error;
+                if (!Array.isArray(data) || data.length !== 1) {
+                    throw new Error('Supabase did not confirm deletion of the selected station. No record was removed.');
+                }
+
+                const deletedStationId = String(stationId);
+                stationAdminDeletedIds.add(deletedStationId);
+                stationAdminRecords = stationAdminRecords.filter(record => String(record.id) !== deletedStationId);
+                renderStationAdminRows();
+
+                closeDeleteStationModal(true);
+                showToast('Station deleted successfully.', 'success');
+                await loadStationAdminTable();
+                await refreshMapStationsAfterChange();
+                if (window.location.hash === '#agencies') {
+                    const filter = document.getElementById('stationTypeFilter');
+                    if (filter) filter.dispatchEvent(new Event('change'));
+                }
+                return true;
+            } catch (error) {
+                const message = error?.message || String(error) || 'Unable to delete station.';
+                console.error('Error deleting station:', error);
+                if (errorMessage) {
+                    errorMessage.textContent = message;
+                    errorMessage.classList.remove('hidden');
+                }
+                showToast(message, 'error');
+                return false;
+            } finally {
+                stationDeleteInProgress = false;
+                if (confirmButton) {
+                    confirmButton.disabled = false;
+                    confirmButton.textContent = 'Delete Station';
+                }
             }
         }
 
@@ -465,16 +606,21 @@ window.openLightbox = function(url) {
             if (confirmDeleteButton && confirmDeleteButton.dataset.stationEventsBound !== 'true') {
                 confirmDeleteButton.dataset.stationEventsBound = 'true';
                 confirmDeleteButton.addEventListener('click', async () => {
-                    if (!stationPendingDelete) return;
-                    const station = stationPendingDelete;
-                    closeDeleteStationModal();
-                    await deleteStation(station);
+                    if (!stationPendingDelete || stationDeleteInProgress) return;
+                    await deleteStation(stationPendingDelete);
                 });
             }
             if (locationInput && locationInput.dataset.stationEventsBound !== 'true') {
                 locationInput.dataset.stationEventsBound = 'true';
                 locationInput.addEventListener('input', () => {
                     document.getElementById('stationLocationError')?.classList.add('hidden');
+                    if (stationLocationSearchTimer) window.clearTimeout(stationLocationSearchTimer);
+                    stationLocationSearchTimer = window.setTimeout(() => {
+                        searchStationLocations(locationInput.value);
+                    }, 350);
+                });
+                locationInput.addEventListener('keydown', event => {
+                    if (event.key === 'Escape') closeStationLocationSearchSuggestions();
                 });
             }
         }
@@ -672,7 +818,7 @@ window.openLightbox = function(url) {
             const locationCounts = records.reduce((result, record) => {
                 const lat = Number(record.latitude ?? record.lat);
                 const lng = Number(record.longitude ?? record.long ?? record.lng);
-                const label = record.location || record.address;
+                const label = record.location || report.address;
                 const key = label ? String(label).trim() : (Number.isFinite(lat) && Number.isFinite(lng) ? `${lat.toFixed(3)}, ${lng.toFixed(3)}` : 'Unknown location');
                 if (key) result[key] = (result[key] || 0) + 1;
                 return result;
@@ -1012,7 +1158,6 @@ window.openLightbox = function(url) {
 
             output.querySelectorAll('[data-report-index]').forEach((article) => {
                 const openArticle = (event) => {
-                    if (event.target.closest('[data-preview-src]')) return;
                     const index = Number(article.dataset.reportIndex);
                     openReportDetailsModal(filtered[index]);
                 };
@@ -1261,10 +1406,6 @@ window.openLightbox = function(url) {
                 }
                 return;
             }
-            if (typeof isPointInPolygon === 'function' && !isPointInPolygon(_selectedLatLng.lat, _selectedLatLng.lng)) {
-                document.getElementById('boundaryError')?.classList.remove('hidden');
-                return;
-            }
 
             const submitButton = document.getElementById('submitReportBtn');
             if (submitButton) { submitButton.disabled = true; submitButton.textContent = 'Submitting...'; }
@@ -1313,7 +1454,7 @@ window.openLightbox = function(url) {
                 if (errorElement) { errorElement.textContent = error.message || 'Failed to submit report.'; errorElement.classList.remove('hidden'); }
             } finally {
                 if (submitButton) { submitButton.disabled = false; submitButton.textContent = 'Confirm Report'; }
-            }
+                                  }
         }
 
         window.handleCreateReportSubmit = handleCreateReportSubmit;
@@ -1331,14 +1472,14 @@ window.openLightbox = function(url) {
                 : status === 'Cancelled'
                     ? 'bg-slate-100 text-slate-700'
                     : 'bg-amber-100 text-amber-700';
-            const handledBy = record.handled_by || record.answered_by_admin_fullname || record.handled_by_admin_fullname || 'Not assigned';
+            const handledBy = record.handled_by || record.answered_by_admin_fullname || 'Not assigned';
             const deviceId = record.device_id || record.deviceId || record.reporter_device_id || 'N/A';
 
             if (title) title.textContent = `Call Information - ${date ? formatDate(date) + ' ' + formatTime(date) : '-'}`;
             content.innerHTML = `
                 <dl class="grid gap-3 sm:grid-cols-2">
                     <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Call ID</dt><dd class="mt-1 break-words text-sm text-slate-800">${escapeHtml(record.id || '-')}</dd></div>
-                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Status</dt><dd class="mt-1"><span class="rounded-full px-2 py-0.5 text-xs font-semibold ${statusStyles}">${escapeHtml(status)}</span></dd></div>
+                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate500">Status</dt><dd class="mt-1"><span class="rounded-full px-2 py-0.5 text-xs font-semibold ${statusStyles}">${escapeHtml(status)}</span></dd></div>
                     <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Date</dt><dd class="mt-1 text-sm text-slate-800">${escapeHtml(date ? formatDate(date) : '-')}</dd></div>
                     <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Time</dt><dd class="mt-1 text-sm text-slate-800">${escapeHtml(date ? formatTime(date) : '-')}</dd></div>
                     <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Handled By</dt><dd class="mt-1 text-sm text-slate-800">${escapeHtml(handledBy)}</dd></div>
@@ -1354,6 +1495,7 @@ window.openLightbox = function(url) {
         }
 
         async function openReportDetailsModal(report) {
+
             const modal = document.getElementById('detailsModal');
             const content = document.getElementById('detailsContent');
             const title = document.getElementById('detailsTitle');
@@ -1363,10 +1505,10 @@ window.openLightbox = function(url) {
             const category = analyticsCategory(report.category);
             const status = normalizeReportStatus(report.status);
             const statusStyles = {
-                ACTIVE: 'bg-sky-100 text-sky-700',
-                RESPONDING: 'bg-amber-100 text-amber-700',
-                RESOLVED: 'bg-emerald-100 text-emerald-700',
-                CANCELLED: 'bg-slate-100 text-slate-700'
+                ACTIVE: 'bg-sky-500 text-sky-700',
+                RESPONDING: 'bg-amber-500 text-amber-700',
+                RESOLVED: 'bg-emerald-500 text-emerald-700',
+                CANCELLED: 'bg-slate-500 text-slate-700'
             };
             const deviceId = report.device_id || report.deviceId || report.reporter_device_id || '-';
             const image = getImageUrl(getReportImageSource(report));
@@ -1487,154 +1629,217 @@ window.openLightbox = function(url) {
             return '';
         }
 
-        function setSelectedReportLocation(lat, lng, address = '') {
-            const latitude = Number(lat);
-            const longitude = Number(lng);
+        let stationLocationMap = null;
+        let stationLocationMarker = null;
+        let stationSelectedLatLng = null;
+        let stationLocationSearchTimer = null;
+        let stationLocationValid = false;
 
-            if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
-                document.getElementById('locationError')?.classList.remove('hidden');
-                return false;
+        function updateStationLocationValidity() {
+            const submitButton = document.getElementById('stationSubmitButton');
+            const warning = document.getElementById('stationLocationError');
+            const coordinates = stationSelectedLatLng;
+            const valid = Boolean(coordinates
+                && typeof window.isPointInPolygon === 'function'
+                && window.isPointInPolygon(coordinates.lat, coordinates.lng));
+
+            stationLocationValid = valid;
+            if (coordinates && !valid) {
+                if (warning) {
+                    warning.textContent = 'Invalid location. Please select a location within the allowed area.';
+                    warning.classList.remove('hidden');
+                }
+            } else if (warning) {
+                warning.classList.add('hidden');
             }
 
-            if (typeof isPointInPolygon === 'function' && !isPointInPolygon(latitude, longitude)) {
+            if (submitButton) {
+                submitButton.disabled = !valid;
+            }
+            return valid;
+        }
+
+        function stationCoordinateKeyFromLatLng(lat, lng) {
+            return `${Number(lat).toFixed(7)},${Number(lng).toFixed(7)}`;
+        }
+
+        function setStationCoordinates(lat, lng) {
+            const latitude = Number(lat);
+            const longitude = Number(lng);
+            if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return false;
+
+            stationSelectedLatLng = { lat: latitude, lng: longitude };
+            const display = document.getElementById('stationCoordinatesDisplay');
+            if (display) display.textContent = `Latitude ${latitude.toFixed(6)}, Longitude ${longitude.toFixed(6)}`;
+
+            if (stationLocationMap) {
+                stationLocationMap.flyTo([latitude, longitude], Math.max(stationLocationMap.getZoom(), 16), { animate: true });
+                if (stationLocationMarker) {
+                    stationLocationMarker.setLatLng([latitude, longitude]);
+                } else {
+                    stationLocationMarker = L.marker([latitude, longitude], { draggable: true }).addTo(stationLocationMap);
+                    stationLocationMarker.on('dragend', event => {
+                        const point = event.target.getLatLng();
+                        const lat = point.lat;
+                        const lng = point.lng;
+                        selectStationMapLocation(lat, lng, true);
+                    });
+                }
+            }
+            updateStationLocationValidity();
+            return true;
+        }
+
+        async function selectStationMapLocation(lat, lng, reverseGeocode = true) {
+            if (!setStationCoordinates(lat, lng)) return;
+            document.getElementById('stationLocationSuggestions')?.classList.add('hidden');
+            const status = document.getElementById('stationLocationStatus');
+
+            if (!reverseGeocode) return;
+            if (status) status.textContent = 'Finding the address for the selected map pin...';
+            try {
+                const address = String(await window.reverseGeocodeCoordinates?.(lat, lng) || '').trim();
+                if (address) {
+                    document.getElementById('stationLocationName').value = address;
+                    if (status) status.textContent = 'Address updated from the map pin. You can edit it if needed.';
+                } else if (status) {
+                    status.textContent = 'Pin selected. Address lookup unavailable; coordinates will still be saved.';
+                }
+            } catch (_) {
+                if (status) status.textContent = 'Pin selected. Address lookup unavailable; coordinates will still be saved.';
+            }
+        }
+
+        function initializeStationLocationMap(latitude = 10.7202, longitude = 122.5525, zoom = 14) {
+            if (!window.L) return;
+            const mapElement = document.getElementById('stationLocationMap');
+            if (!mapElement) return;
+
+            if (stationLocationMap) stationLocationMap.remove();
+            stationLocationMap = L.map(mapElement, { center: [latitude, longitude], zoom, zoomControl: true });
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                attribution: '© OpenStreetMap contributors'
+            }).addTo(stationLocationMap);
+
+            stationLocationMap.on('click', event => selectStationMapLocation(event.latlng.lat, event.latlng.lng, true));
+            window.setTimeout(() => stationLocationMap?.invalidateSize(), 100);
+
+            if (stationSelectedLatLng) {
+                setStationCoordinates(stationSelectedLatLng.lat, stationSelectedLatLng.lng);
+            }
+        }
+
+        function closeStationLocationSearchSuggestions() {
+            const suggestions = document.getElementById('stationLocationSuggestions');
+            if (suggestions) {
+                suggestions.innerHTML = '';
+                suggestions.classList.add('hidden');
+            }
+        }
+
+        async function searchStationLocations(query) {
+            const searchText = String(query || '').trim();
+            const suggestions = document.getElementById('stationLocationSuggestions');
+            const status = document.getElementById('stationLocationStatus');
+            if (!suggestions) return;
+
+            if (searchText.length < 3) {
+                closeStationLocationSearchSuggestions();
+                return;
+            }
+
+            if (status) status.textContent = 'Searching locations...';
+            try {
+                const results = await window.searchLocationSuggestions?.(searchText) || [];
+                const permitted = results.filter(result => typeof window.isPointInPolygon !== 'function'
+                    || window.isPointInPolygon(result.latitude, result.longitude));
+                const prioritized = permitted.slice().sort((a, b) => {
+                    const textA = `${a.displayName} ${a.rawName}`.toLowerCase();
+                    const textB = `${b.displayName} ${b.rawName}`.toLowerCase();
+                    const scoreA = /iloilo city|iloilo province|iloilo/.test(textA) ? 1 : 0;
+                    const scoreB = /iloilo city|iloilo province|iloilo/.test(textB) ? 1 : 0;
+                    return scoreB - scoreA;
+                });
+
+                if (!prioritized.length) {
+                    suggestions.innerHTML = '<p class="px-3 py-3 text-xs text-slate-500">No matching locations found. You can move the map pin instead.</p>';
+                    suggestions.classList.remove('hidden');
+                    if (status) status.textContent = 'No autocomplete matches. The map pin can still be used.';
+                    return;
+                }
+
+                suggestions.innerHTML = prioritized.map((result, index) => `
+                    <button type="button" data-station-location-index="${index}" class="block w-full border-b border-slate-100 px-3 py-2 text-left text-xs text-slate-700 last:border-b-0 hover:bg-blue-50">
+                        <span class="block font-semibold">${stationAdminEscape(result.displayName)}</span>
+                    </button>
+                `).join('');
+                suggestions.classList.remove('hidden');
+
+                suggestions.querySelectorAll('[data-station-location-index]').forEach(button => {
+                    button.addEventListener('mousedown', event => event.preventDefault());
+                    button.addEventListener('click', () => {
+                        const result = prioritized[Number(button.dataset.stationLocationIndex)];
+                        if (!result) return;
+                        document.getElementById('stationLocationName').value = result.displayName;
+                        closeStationLocationSearchSuggestions();
+                        selectStationMapLocation(result.latitude, result.longitude, false);
+                        selectStationMapLocation(result.latitude, result.longitude, true);
+                        if (status) status.textContent = 'Location selected. You can edit the address or adjust the pin.';
+                    });
+                });
+            } catch (_) {
+                suggestions.innerHTML = '<p class="px-3 py-3 text-xs text-red-600">Location search is unavailable. Use the map pin instead.</p>';
+                suggestions.classList.remove('hidden');
+                if (status) status.textContent = 'Autocomplete unavailable. The map pin can still be used.';
+            }
+        }
+
+        function setSelectedReportLocation(latitude, longitude, address = '') {
+            const lat = Number(latitude);
+            const lng = Number(longitude);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
+
+            if (typeof window.isPointInPolygon === 'function' && !window.isPointInPolygon(lat, lng)) {
                 _selectedLatLng = null;
                 _selectedLocationAddress = '';
                 document.getElementById('boundaryError')?.classList.remove('hidden');
                 document.getElementById('locationError')?.classList.add('hidden');
+                const display = document.getElementById('selectedLocationDisplay');
+                if (display) {
+                    display.textContent = 'Selected location is outside Iloilo City.';
+                    display.className = 'text-xs text-red-600';
+                }
                 return false;
             }
 
-            _selectedLatLng = { lat: latitude, lng: longitude };
+            _selectedLatLng = { lat, lng };
             _selectedLocationAddress = String(address || '').trim();
+
             document.getElementById('boundaryError')?.classList.add('hidden');
             document.getElementById('locationError')?.classList.add('hidden');
-
             const display = document.getElementById('selectedLocationDisplay');
             if (display) {
                 display.textContent = _selectedLocationAddress
-                    ? `${_selectedLocationAddress} (${latitude.toFixed(5)}, ${longitude.toFixed(5)})`
-                    : `Selected: ${latitude.toFixed(5)}, ${longitude.toFixed(5)}`;
-                display.className = 'text-xs font-semibold text-blue-700';
+                    ? `${_selectedLocationAddress} (${lat.toFixed(6)}, ${lng.toFixed(6)})`
+                    : `Pinned location: ${lat.toFixed(6)}, ${lng.toFixed(6)}`;
+                display.className = 'text-xs text-slate-600';
             }
 
             if (_createReportMap) {
-                _createReportMap.flyTo([latitude, longitude], 16, { animate: true });
-                if (_createReportTempMarker) _createReportMap.removeLayer(_createReportTempMarker);
-                _createReportTempMarker = L.marker([latitude, longitude]).addTo(_createReportMap);
+                _createReportMap.flyTo([lat, lng], Math.max(_createReportMap.getZoom(), 16), { animate: true });
+                if (_createReportTempMarker) {
+                    _createReportTempMarker.setLatLng([lat, lng]);
+                } else {
+                    _createReportTempMarker = L.marker([lat, lng], { draggable: true }).addTo(_createReportMap);
+                    _createReportTempMarker.on('dragend', event => {
+                        const point = event.target.getLatLng();
+                        setSelectedReportLocation(point.lat, point.lng, '');
+                        reverseGeocodeReportLocation(point.lat, point.lng);
+                    });
+                }
             }
 
             return true;
         }
 
-        async function searchReportLocations(query) {
-            const suggestions = document.getElementById('locationSuggestions');
-            const status = document.getElementById('locationSearchStatus');
-            const searchText = String(query || '').trim();
-
-            if (searchText.length < 3) {
-                suggestions?.classList.add('hidden');
-                if (suggestions) suggestions.innerHTML = '';
-                status?.classList.add('hidden');
-                return;
-            }
-
-            if (_locationSearchAbort) _locationSearchAbort.abort();
-            _locationSearchAbort = new AbortController();
-
-            if (status) {
-                status.textContent = 'Searching locations...';
-                status.classList.remove('hidden');
-            }
-
-            try {
-                const params = new URLSearchParams({
-                    format: 'jsonv2',
-                    q: `${searchText}, Iloilo City, Iloilo, Western Visayas, Philippines`,
-                    limit: '8',
-                    addressdetails: '1',
-                    countrycodes: 'ph',
-                    viewbox: '122.4700,10.8100,122.6300,10.6500',
-                    bounded: '1'
-                });
-
-                const response = await fetch(`https://nominatim.openstreetmap.org/search?${params}`, {
-                    headers: { 'Accept': 'application/json' },
-                    signal: _locationSearchAbort.signal
-                });
-                if (!response.ok) throw new Error(`Location search failed (${response.status})`);
-
-                const results = await response.json();
-                const filtered = results.filter(result => {
-                    const lat = Number(result.lat);
-                    const lng = Number(result.lon);
-                    const text = `${result.display_name || ''} ${result.address?.city || ''} ${result.address?.municipality || ''}`.toLowerCase();
-                    return Number.isFinite(lat) && Number.isFinite(lng)
-                        && isPointInPolygon(lat, lng)
-                        && text.includes('iloilo');
-                });
-
-                if (!suggestions) return;
-
-                if (!filtered.length) {
-                    suggestions.innerHTML = '<p class="px-3 py-3 text-xs text-slate-500">No locations found within Iloilo City.</p>';
-                    suggestions.classList.remove('hidden');
-                    if (status) status.textContent = 'No matching location in Iloilo City.';
-                    return;
-                }
-
-                suggestions.innerHTML = filtered.map((result, index) => `
-                    <button type="button" data-location-index="${index}" class="block w-full border-b border-slate-100 px-3 py-2 text-left text-xs text-slate-700 last:border-b-0 hover:bg-blue-50">
-                        <span class="block font-semibold">${escapeHtml(result.name || result.display_name)}</span>
-                        <span class="mt-0.5 block text-slate-500">${escapeHtml(result.display_name)}</span>
-                    </button>
-                `).join('');
-                suggestions.classList.remove('hidden');
-                if (status) status.textContent = `${filtered.length} location${filtered.length === 1 ? '' : 's'} found.`;
-
-                suggestions.querySelectorAll('[data-location-index]').forEach(button => {
-                    button.addEventListener('mousedown', event => event.preventDefault());
-                    button.addEventListener('click', () => {
-                        const result = filtered[Number(button.dataset.locationIndex)];
-                        if (!setSelectedReportLocation(result.lat, result.lon, result.display_name)) return;
-                        const input = document.getElementById('locationSearchInput');
-                        if (input) input.value = result.display_name;
-                        suggestions.innerHTML = '';
-                        suggestions.classList.add('hidden');
-                        if (status) status.textContent = 'Location selected.';
-                    });
-                });
-            } catch (error) {
-                if (error.name === 'AbortError') return;
-                if (suggestions) {
-                    suggestions.innerHTML = '<p class="px-3 py-3 text-xs text-red-600">Location search is unavailable. Please try again or select on the map.</p>';
-                    suggestions.classList.remove('hidden');
-                }
-                if (status) status.textContent = 'Unable to search locations.';
-            }
-        }
-
-        async function reverseGeocodeReportLocation(latitude, longitude) {
-            const searchInput = document.getElementById('locationSearchInput');
-            const status = document.getElementById('locationSearchStatus');
-            if (status) {
-                status.textContent = 'Finding selected address...';
-                status.classList.remove('hidden');
-            }
-
-            try {
-                const params = new URLSearchParams({ format: 'jsonv2', lat: String(latitude), lon: String(longitude), addressdetails: '1' });
-                const response = await fetch(`https://nominatim.openstreetmap.org/reverse?${params}`, { headers: { 'Accept': 'application/json' } });
-                if (!response.ok) throw new Error('Reverse geocoding failed');
-                const result = await response.json();
-                const address = String(result?.display_name || '').trim();
-                if (address) {
-                    _selectedLocationAddress = address;
-                    if (searchInput) searchInput.value = address;
-                    const display = document.getElementById('selectedLocationDisplay');
-                    if (display) display.textContent = `${address} (${latitude.toFixed(5)}, ${longitude.toFixed(5)})`;
-                    if (status) status.textContent = 'Address found for the selected map location.';
-                }
-            } catch (_) {
-                if (status) status.textContent = 'Coordinates selected. Address lookup unavailable.';
-            }
-        }
+        window.setSelectedReportLocation = setSelectedReportLocation;

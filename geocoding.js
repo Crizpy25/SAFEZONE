@@ -266,12 +266,10 @@
         const request = enqueueNominatim(async () => {
             const params = new URLSearchParams({
                 format: 'jsonv2',
-                q: `${searchText}, Iloilo City, Iloilo, Western Visayas, Philippines`,
+                q: searchText,
                 limit: '5',
                 addressdetails: '1',
                 countrycodes: 'ph',
-                viewbox: '122.4700,10.8100,122.6300,10.6500',
-                bounded: '1',
                 'accept-language': 'en'
             });
             const response = await fetch(`${NOMINATIM_REVERSE_URL.replace('/reverse', '/search')}?${params}`, {

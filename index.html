@@ -789,9 +789,19 @@
                 </div>
                 <div>
                     <label for="stationLocationName" class="mb-1 block text-sm font-semibold text-slate-700">Exact Location</label>
-                    <input id="stationLocationName" required maxlength="300" placeholder="Street, barangay, city, province" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none transition focus:border-blue-500 focus:ring-4 focus:ring-blue-100">
-                    <p id="stationLocationStatus" class="mt-1 text-xs text-slate-500">Enter the station's complete address. SAFEZONE will generate the coordinates.</p>
+                    <div class="relative">
+                        <input id="stationLocationName" type="search" autocomplete="off" required maxlength="300" placeholder="Search an address, street, barangay, city, or province" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none transition focus:border-blue-500 focus:ring-4 focus:ring-blue-100">
+                        <div id="stationLocationSuggestions" class="absolute z-[10020] mt-1 hidden max-h-52 w-full overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-lg"></div>
+                    </div>
+                    <p id="stationLocationStatus" class="mt-1 text-xs text-slate-500">Search for a location or click and drag the map pin.</p>
                     <p id="stationLocationError" class="mt-1 hidden text-xs text-red-600"></p>
+                </div>
+                <div>
+                    <div class="mb-1 flex items-center justify-between gap-3">
+                        <span class="text-sm font-semibold text-slate-700">Map Pin</span>
+                        <span id="stationCoordinatesDisplay" class="text-xs font-medium text-slate-500">Coordinates: not selected</span>
+                    </div>
+                    <div id="stationLocationMap" class="h-64 w-full rounded-lg border border-slate-200 bg-slate-100 sm:h-72"></div>
                 </div>
                 <div class="flex justify-end gap-2 border-t border-slate-200 pt-4">
                     <button type="button" onclick="closeStationModal()" class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-100">Cancel</button>
@@ -814,6 +824,7 @@
             </div>
             <div class="space-y-4 p-5">
                 <p id="deleteStationMessage" class="text-sm leading-6 text-slate-600">Are you sure you want to delete this station?</p>
+                <p id="deleteStationError" class="hidden rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"></p>
                 <div class="flex justify-end gap-2">
                     <button type="button" onclick="closeDeleteStationModal()" class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-100">Cancel</button>
                     <button id="confirmDeleteStationButton" type="button" class="rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-red-500">Delete Station</button>
