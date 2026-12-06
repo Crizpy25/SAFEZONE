@@ -85,6 +85,7 @@ const reportWorkflowUpdatesInProgress = new Set();
 const incomingReportQueue = [];
 let activeIncomingReportId = null;
 if (!window.allIncidents) window.allIncidents = [];
+if (!window.allIncidentRecords) window.allIncidentRecords = [];
 
 function getCurrentAdminInfo() {
     const adminId = sessionStorage.getItem('adminUserID');
@@ -106,7 +107,7 @@ async function claimReport(reportId) {
         if (adminError) throw adminError;
 
         const adminName = adminData?.fullname || null;
-        const updateData = { status: 'assigned' };
+        const updateData = { status: 'responding' };
         if (adminName) updateData.handled_by = adminName;
 
         const { data, error } = await window.supabaseClient
@@ -119,8 +120,8 @@ async function claimReport(reportId) {
 
         if (error) throw error;
         if (!data) return false;
-        if (String(data.status || '').toLowerCase().trim() !== 'assigned') {
-            throw new Error(`The database saved incident status "${data.status || '-'}" instead of "assigned".`);
+        if (String(data.status || '').toLowerCase().trim() !== 'responding') {
+            throw new Error(`The database saved incident status "${data.status || '-'}" instead of "responding".`);
         }
         return data;
     } catch (e) {
@@ -922,7 +923,65 @@ function updateActiveCounters() {
     if (policeEl) policeEl.textContent = counts.Police;
     if (fireEl) fireEl.textContent = counts.Fire;
     if (medicEl) medicEl.textContent = counts.Medic;
+    updateIncidentAnalyticsBar();
     updateReportsList();
+}
+
+function getIncidentAnalyticsCategory(category) {
+    const normalized = normalizeEmergencyCategory(category);
+    return normalized === 'Medic' ? 'Medical' : normalized;
+}
+
+function updateIncidentAnalyticsBar(records = window.allIncidentRecords) {
+    const counts = { Police: 0, Medical: 0, Fire: 0, Active: 0, Responding: 0 };
+    const seenIds = new Set();
+
+    (Array.isArray(records) ? records : []).forEach(report => {
+        const id = String(report?.id || '');
+        if (id && seenIds.has(id)) return;
+        if (id) seenIds.add(id);
+
+        const status = String(report?.status || '').toLowerCase().trim();
+        if (status !== 'active' && status !== 'responding') return;
+
+        if (status === 'active') counts.Active += 1;
+        if (status === 'responding') counts.Responding += 1;
+
+        const category = getIncidentAnalyticsCategory(report?.category);
+        if (category === 'Police' || category === 'Medical' || category === 'Fire') {
+            counts[category] += 1;
+        }
+    });
+
+    const values = {
+        mapAnalyticsPolice: counts.Police,
+        mapAnalyticsMedical: counts.Medical,
+        mapAnalyticsFire: counts.Fire,
+        mapAnalyticsActive: counts.Active,
+        mapAnalyticsResponding: counts.Responding
+    };
+    Object.entries(values).forEach(([id, value]) => {
+        const element = document.getElementById(id);
+        if (element) element.textContent = String(value);
+    });
+}
+
+function upsertIncidentAnalyticsRecord(report) {
+    if (!report?.id) return;
+    const id = String(report.id);
+    const records = Array.isArray(window.allIncidentRecords) ? window.allIncidentRecords : [];
+    const exists = records.some(item => String(item?.id) === id);
+    window.allIncidentRecords = exists
+        ? records.map(item => String(item?.id) === id ? report : item)
+        : [report, ...records];
+    updateIncidentAnalyticsBar();
+}
+
+function removeIncidentAnalyticsRecord(incidentId) {
+    const id = String(incidentId || '');
+    if (!Array.isArray(window.allIncidentRecords)) return;
+    window.allIncidentRecords = window.allIncidentRecords.filter(item => String(item?.id) !== id);
+    updateIncidentAnalyticsBar();
 }
 
 function updateReportsList() {
@@ -962,11 +1021,10 @@ function updateReportsList() {
 
 function normalizeNotificationStatus(status) {
     const value = String(status || '').toLowerCase().trim();
-    if (value === 'en_route' || value === 'en route' || value === 'en-route') return 'EN ROUTE';
+    if (value === 'en_route' || value === 'en route' || value === 'en-route' || value === 'assigned') return 'RESPONDING';
     if (value.includes('respond')) return 'RESPONDING';
     if (value.includes('resolve') || value === 'completed') return 'RESOLVED';
     if (value.includes('cancel')) return 'CANCELLED';
-    if (value.includes('assign')) return 'EN ROUTE';
     return 'ACTIVE';
 }
 
@@ -975,8 +1033,8 @@ function isTerminalIncidentStatus(status) {
     return ['resolved', 'completed', 'cancelled', 'canceled'].includes(value);
 }
 
-// Marker colors use the raw database workflow status. Notification labels
-// intentionally keep their existing assigned-to-En Route presentation.
+// Marker colors use the raw database workflow status. Legacy assigned/en_route
+// values are treated as responding for display compatibility only.
 function getIncidentMarkerStatus(status) {
     const value = String(status || '').toLowerCase().trim();
     if (isTerminalIncidentStatus(value)) return 'TERMINAL';
@@ -1122,12 +1180,9 @@ function openNotificationDetailsModal(report) {
     const deviceId = getReporterDeviceId(report);
     const imageUrl = getNotificationImageUrl(report);
     const description = String(report.description || 'No description provided');
-    const location = getNotificationLocation(report);
+    const location = getNotificationReadableLocation(report);
     const timestamp = formatNotificationTimestamp(report);
-
-    const rawDate = parseReportTimestamp(report.created_at || report.updated_at || report.timestamp || new Date());
-    const dateStr = Number.isNaN(rawDate.getTime()) ? '-' : new Intl.DateTimeFormat('en-US', { month: '2-digit', day: '2-digit', year: 'numeric', timeZone: window.SAFEZONE_TIME_ZONE || 'Asia/Manila' }).format(rawDate);
-    const timeStr = Number.isNaN(rawDate.getTime()) ? '-' : new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: window.SAFEZONE_TIME_ZONE || 'Asia/Manila' }).format(rawDate);
+    const resolvedAt = status === 'RESOLVED' ? formatResolvedAt(report.resolved_at) : '';
 
     const modal = document.getElementById('notificationDetailsModal');
     const content = document.getElementById('notificationDetailsContent');
@@ -1138,15 +1193,13 @@ function openNotificationDetailsModal(report) {
         title.textContent = `${type} report - ${timestamp}`;
     }
 
-    const lat = Number(report.latitude || report.lat);
-    const lng = Number(report.longitude || report?.long || report?.longtitude);
     const reporterName = report.reporter_name || report.reporterName || report.name || report.fullname || null;
     const contactNumber = report.phone_number || report.contact_number || report.contactNumber || report.phone || null;
 
     const metaFields = Object.entries(report)
         .filter(([key, value]) => {
             if (!value && value !== 0) return false;
-            const excluded = ['id','category','status','description','latitude','longitude','lat','lng','longtitude','image_url','created_at','updated_at','device_id','reporter_device_id','reporter_name','phone_number','location','address','handled_by'];
+            const excluded = ['id','category','status','description','latitude','longitude','lat','lng','longtitude','image_url','created_at','updated_at','resolved_at','device_id','reporter_device_id','reporter_name','phone_number','location','location_name','address','handled_by'];
             if (excluded.includes(key)) return false;
             return true;
         })
@@ -1193,6 +1246,12 @@ function openNotificationDetailsModal(report) {
                 <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Status</dt>
                 <dd class="mt-1 break-words text-sm text-slate-800"><span class="rounded-full px-2 py-0.5 text-xs font-semibold ${getNotificationBadgeClass(status)}">${escapeMapHtml(status)}</span></dd>
             </div>
+            ${status === 'RESOLVED' ? `
+                <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Resolved At</dt>
+                    <dd class="mt-1 break-words text-sm font-semibold text-slate-800">${escapeMapHtml(resolvedAt)}</dd>
+                </div>
+            ` : ''}
             <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
                 <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Reporter Device ID</dt>
                 <dd class="mt-1 break-words text-sm text-slate-800">${deviceId ? escapeMapHtml(deviceId) : '-'}</dd>
@@ -1201,7 +1260,6 @@ function openNotificationDetailsModal(report) {
                 <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Location Information</dt>
                 <dd class="mt-2 space-y-2 text-sm text-slate-800">
                     <div><span class="block text-xs font-semibold text-slate-500">Location Name</span><span class="mt-1 block break-words font-medium">${escapeMapHtml(location)}</span></div>
-                    ${Number.isFinite(lat) && Number.isFinite(lng) ? `<div class="border-t border-slate-200 pt-2"><span class="block text-xs font-semibold text-slate-500">Location Coordinates</span><span class="mt-1 block break-all font-mono text-sm text-slate-800">${escapeMapHtml(`${lat.toFixed(6)}, ${lng.toFixed(6)}`)}</span></div>` : ''}
                 </dd>
             </div>
             ${metaFields || ''}
@@ -1266,6 +1324,16 @@ function getNotificationLocation(report) {
     return '';
 }
 
+function getNotificationReadableLocation(report) {
+    const coordinateOnly = /^\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*$/;
+    const candidates = [report?.location_name, report?.address, report?.location];
+    const readable = candidates.find(value => {
+        const text = String(value || '').trim();
+        return text && !coordinateOnly.test(text);
+    });
+    return readable ? String(readable).trim() : 'Location unavailable';
+}
+
 function formatNotificationTimestamp(report) {
     const raw = report?.created_at || report?.updated_at || report?.timestamp || new Date().toISOString();
     const date = parseReportTimestamp(raw);
@@ -1274,6 +1342,26 @@ function formatNotificationTimestamp(report) {
     const dateLabel = new Intl.DateTimeFormat('en-US', { month: '2-digit', day: '2-digit', year: 'numeric', timeZone }).format(date);
     const timeLabel = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone }).format(date);
     return `${dateLabel} ${timeLabel}`;
+}
+
+function formatResolvedAt(value) {
+    const date = parseReportTimestamp(value);
+    if (Number.isNaN(date.getTime())) return 'Not available';
+
+    const timeZone = window.SAFEZONE_TIME_ZONE || 'Asia/Manila';
+    const dateLabel = new Intl.DateTimeFormat('en-US', {
+        month: 'long',
+        day: 'numeric',
+        year: 'numeric',
+        timeZone
+    }).format(date);
+    const timeLabel = new Intl.DateTimeFormat('en-US', {
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+        timeZone
+    }).format(date);
+    return `${dateLabel} • ${timeLabel}`;
 }
 
 function updateNotificationToggle() {
@@ -1455,6 +1543,8 @@ async function loadReports() {
         }
         if (!data) return;
 
+        window.allIncidentRecords = Array.isArray(data) ? data : [];
+        updateIncidentAnalyticsBar();
         window.allIncidents = (data || []).filter(report => {
             const lat = report.latitude || report.lat;
             const lng = report.longitude || report.long || report.longtitude;
@@ -1470,8 +1560,10 @@ async function loadReports() {
 }
 
 function getHandlingStatus(report) {
-    if (report.status === 'resolved') return 'RESOLVED';
-    if (report.status === 'cancelled') return 'CANCELLED';
+    const status = normalizeNotificationStatus(report.status);
+    if (status === 'RESOLVED') return 'RESOLVED';
+    if (status === 'CANCELLED') return 'CANCELLED';
+    if (status === 'RESPONDING') return 'RESPONDING';
     if (report.handled_by) return 'ASSIGNED';
     return 'Waiting for an available admin';
 }
@@ -1512,6 +1604,36 @@ function getReportPopupLocation(report) {
     return getReportCompleteAddress(report);
 }
 
+function getPopupReportStatus(status) {
+    const value = String(status || '').toLowerCase().trim();
+    const labels = {
+        active: 'Active',
+        responding: 'Responding',
+        resolved: 'Resolved',
+        cancelled: 'Cancelled',
+        canceled: 'Canceled',
+        assigned: 'Assigned',
+        en_route: 'En Route',
+        'en route': 'En Route',
+        'en-route': 'En Route',
+        completed: 'Completed'
+    };
+    const label = labels[value] || (value ? value.replace(/[_-]+/g, ' ').replace(/\b\w/g, character => character.toUpperCase()) : 'Unknown');
+    const normalized = normalizeNotificationStatus(status);
+    const styles = {
+        ACTIVE: 'background:#e0f2fe;color:#0369a1;',
+        RESPONDING: 'background:#fef3c7;color:#b45309;',
+        RESOLVED: 'background:#d1fae5;color:#047857;',
+        CANCELLED: 'background:#e2e8f0;color:#475569;',
+        ASSIGNED: 'background:#e0e7ff;color:#4338ca;',
+        'EN ROUTE': 'background:#fef3c7;color:#b45309;'
+    };
+    return {
+        label,
+        style: styles[normalized] || styles.ACTIVE
+    };
+}
+
 function getIncidentPopupHtml(report, id) {
     const lat = Number(report.latitude || report.lat);
     const lng = Number(report.longitude || report.long || report.longtitude);
@@ -1527,6 +1649,7 @@ function getIncidentPopupHtml(report, id) {
                 : getRecommendedHospital(lat, lng)
         : null;
     const completeAddress = getReportCompleteAddress(report);
+    const popupStatus = getPopupReportStatus(report.status);
     const recommendedHtml = recommended ? `
         <div style="margin-top:10px; border-top:1px solid #e2e8f0; padding-top:8px;">
             <div style="font-size:11px; font-weight:700; color:#0f172a; text-transform:uppercase; letter-spacing:.05em; margin-bottom:6px;">Nearest Station</div>
@@ -1545,8 +1668,8 @@ function getIncidentPopupHtml(report, id) {
 
     const workflowAction = getReportWorkflowAction(report);
     const workflowButton = workflowAction ? `
-        <button type="button" data-report-workflow-id="${escapeMapHtml(id)}" onclick="event.stopPropagation(); window.advanceReportWorkflow('${escapeMapHtml(id)}')"
-            style="flex:1;background:#28a745;color:white;border:none;padding:8px;border-radius:4px;cursor:pointer;font-weight:600;font-size:13px;">
+        <button type="button" data-report-workflow-id="${escapeMapHtml(id)}" ${workflowAction.disabled ? 'disabled aria-disabled="true" title="This report is already confirmed"' : `onclick="event.stopPropagation(); window.advanceReportWorkflow('${escapeMapHtml(id)}')"`}
+            style="flex:1;background:${workflowAction.disabled ? '#64748b' : '#28a745'};color:white;border:none;padding:8px;border-radius:4px;cursor:${workflowAction.disabled ? 'not-allowed' : 'pointer'};font-weight:600;font-size:13px;opacity:${workflowAction.disabled ? '.72' : '1'};">
             ${escapeMapHtml(workflowAction.label.toUpperCase())}
         </button>
     ` : '';
@@ -1557,6 +1680,7 @@ function getIncidentPopupHtml(report, id) {
                 ${escapeMapHtml((report.category || 'emergency').toUpperCase())}
             </div>
             <div style="font-size:13px; color:#334155; line-height:1.5;">${escapeMapHtml(report.description || 'No description provided')}</div>
+            <div style="margin-top:7px; font-size:12px; color:#334155; display:flex; align-items:center; gap:5px;"><strong>Status:</strong><span style="${popupStatus.style} display:inline-flex; padding:2px 7px; border-radius:999px; font-size:11px; font-weight:700;">${escapeMapHtml(popupStatus.label)}</span></div>
             ${report.phone_number ? `<div style="font-size:13px; color:#334155; line-height:1.5; margin-top:4px;"><strong>Phone:</strong> ${escapeMapHtml(report.phone_number)}</div>` : ''}
             ${report.image_url ? `<img src="${report.image_url}" style="width:100%; max-height:120px; object-fit:cover; border-radius:6px; margin-top:8px; cursor:pointer;" onclick="window.openLightbox('${report.image_url.replace(/'/g, "\\'")}')" onerror="this.style.display='none'"/>` : ''}
             ${recommendedHtml}
@@ -1745,6 +1869,16 @@ async function markAsCancelled(incidentId) {
         if (error) throw error;
         if (!data || data.length === 0) throw new Error('The report could not be cancelled.');
 
+        await window.recordActivityLog?.({
+            action: 'status_changed',
+            category: 'reports',
+            description: 'Cancelled incident report.',
+            target_type: 'incident',
+            target_id: id,
+            new_values: { status: data[0].status }
+        });
+
+        upsertIncidentAnalyticsRecord(data[0]);
         removeMarkerFromMap(id);
         renderNotificationPanel();
         updateActiveCounters();
@@ -1765,11 +1899,11 @@ async function markAsCancelled(incidentId) {
 function getReportWorkflowAction(report) {
     const status = String(report?.status || '').toLowerCase().trim();
     if (['resolved', 'completed', 'cancelled', 'canceled'].includes(status)) return null;
-    if (['en_route', 'en route', 'en-route'].includes(status)) return { label: 'Mark as Responding', nextStatus: 'responding' };
-    if (['responding', 'in_progress', 'in progress'].includes(status)) return { label: 'Resolve Report', nextStatus: 'resolved' };
-    if (status === 'assigned') return { label: 'Mark as Responding', nextStatus: 'responding' };
-    // The database uses the existing `assigned` value for the En Route stage.
-    return { label: 'Confirm Report', nextStatus: 'assigned' };
+    if (['responding', 'in_progress', 'in progress', 'assigned', 'en_route', 'en route', 'en-route'].includes(status)) {
+        return { label: 'Confirmed', nextStatus: null, disabled: true };
+    }
+    if (status === 'active') return { label: 'Confirm Report', nextStatus: 'responding' };
+    return null;
 }
 
 async function advanceReportWorkflow(incidentId) {
@@ -1792,13 +1926,14 @@ async function advanceReportWorkflow(incidentId) {
 
         const action = getReportWorkflowAction(report);
         if (!action) return true;
+        if (action.disabled) return true;
 
         const popupWasOpen = Boolean(window.incidentLayer?.getLayers?.().some(marker =>
             String(marker?.incidentId || '') === id && marker.isPopupOpen?.()
         ));
 
         let updatedReport;
-        if (action.nextStatus === 'assigned' && String(report.status || '').toLowerCase().trim() === 'active') {
+        if (action.nextStatus === 'responding' && String(report.status || '').toLowerCase().trim() === 'active') {
             updatedReport = await claimReport(id);
             if (!updatedReport) throw new Error('The incident could not be confirmed. It may already be assigned to another administrator.');
         } else {
@@ -1824,12 +1959,23 @@ async function advanceReportWorkflow(incidentId) {
         if (savedWorkflowStatus !== action.nextStatus) {
             throw new Error(`The database saved status "${updatedReport.status || '-'}" instead of the expected "${action.nextStatus}".`);
         }
+
+        await window.recordActivityLog?.({
+            action: 'status_changed',
+            category: 'reports',
+            description: `Changed incident report from ${report.status} to ${updatedReport.status}.`,
+            target_type: 'incident',
+            target_id: id,
+            old_values: { status: report.status },
+            new_values: { status: updatedReport.status, handled_by: updatedReport.handled_by || null }
+        });
         if (isTerminalIncidentStatus(updatedReport.status)) removeMarkerFromMap(id);
         if (Array.isArray(window.allIncidents)) {
             const existingIndex = window.allIncidents.findIndex(item => String(item.id) === id);
             if (existingIndex >= 0) window.allIncidents[existingIndex] = updatedReport;
             else window.allIncidents = [updatedReport, ...window.allIncidents];
         }
+        upsertIncidentAnalyticsRecord(updatedReport);
 
         await loadReports();
         renderNotificationPanel();
@@ -1862,7 +2008,7 @@ async function advanceReportWorkflow(incidentId) {
     } finally {
         reportWorkflowUpdatesInProgress.delete(id);
         workflowButtons.forEach(button => {
-            button.disabled = false;
+            if (button.getAttribute('aria-disabled') !== 'true') button.disabled = false;
             button.removeAttribute('aria-busy');
         });
     }
@@ -1997,10 +2143,12 @@ if (window.supabaseClient) {
             const report = payload.new;
 
             if (payload.eventType === 'DELETE') {
+                removeIncidentAnalyticsRecord(id);
                 removeMarkerFromMap(id);
             } else if (!report) {
                 return;
             } else {
+                upsertIncidentAnalyticsRecord(report);
                 const terminal = isTerminalIncidentStatus(report.status);
 
                 if (terminal) {

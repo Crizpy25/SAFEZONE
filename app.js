@@ -21,11 +21,39 @@ window.openLightbox = function(url) {
             }
         });
 
+        function isActivityLogAdmin() {
+            return String(sessionStorage.getItem('adminRole') || '').toLowerCase() === 'admin';
+        }
+
+        function isDispatcherMode() {
+            return String(window.safezoneAssignedRole || sessionStorage.getItem('adminRole') || '').toLowerCase() === 'dispatcher';
+        }
+
+        function applyActivityLogNavigation() {
+            const nav = document.getElementById('nav-activity-log');
+            if (nav) nav.classList.toggle('hidden', window.safezoneRoleVerified !== true || !isActivityLogAdmin());
+        }
+
+        function applyRoleNavigation() {
+            applyActivityLogNavigation();
+            const dispatcher = window.safezoneRoleVerified !== true || isDispatcherMode();
+            ['nav-dashboard', 'nav-agencies', 'nav-accounts'].forEach(id => {
+                document.getElementById(id)?.classList.toggle('hidden', dispatcher);
+            });
+            document.getElementById('nav-accounts')?.classList.toggle('hidden', window.safezoneRoleVerified !== true || !isActivityLogAdmin());
+            document.getElementById('createReportNavButton')?.classList.toggle('hidden', dispatcher);
+        }
+
         function switchView(view) {
             const aliases = { analytics: 'dashboard', stations: 'agencies' };
             view = aliases[view] || view;
 
-            ['map-monitoring', 'dashboard', 'reports', 'calls', 'agencies'].forEach((name) => {
+            applyRoleNavigation();
+            if ((window.safezoneRoleVerified !== true || isDispatcherMode()) && !['map-monitoring', 'reports', 'calls'].includes(view)) {
+                view = 'map-monitoring';
+            }
+
+            ['map-monitoring', 'dashboard', 'reports', 'calls', 'activity-log', 'accounts', 'agencies'].forEach((name) => {
                 const page = document.getElementById('view-' + name);
                 if (page) page.classList.add('hidden');
                 const nav = document.getElementById('nav-' + name);
@@ -35,7 +63,7 @@ window.openLightbox = function(url) {
                 }
             });
 
-            if (!['map-monitoring', 'dashboard', 'reports', 'calls', 'agencies'].includes(view)) view = 'map-monitoring';
+            if (!['map-monitoring', 'dashboard', 'reports', 'calls', 'activity-log', 'accounts', 'agencies'].includes(view)) view = 'map-monitoring';
 
             const target = document.getElementById('view-' + view);
             if (target) target.classList.remove('hidden');
@@ -48,6 +76,8 @@ window.openLightbox = function(url) {
             if (view === 'reports') window.loadReportRecords?.({ showLoading: true });
             if (view === 'dashboard') loadAnalytics();
             if (view === 'calls') window.renderCallRecords?.().catch?.(error => console.error('[Call Records] Failed to render:', error));
+            if (view === 'activity-log') loadActivityLogs({ resetPage: true });
+            if (view === 'accounts' && isActivityLogAdmin()) loadDispatcherAccounts();
             if (view === 'agencies') loadStationAdminTable();
             if (view === 'map-monitoring') {
                 window.requestAnimationFrame(() => {
@@ -65,6 +95,11 @@ window.openLightbox = function(url) {
             document.getElementById('mobileMenuButton')?.setAttribute('aria-expanded', 'false');
             if (window.location.hash !== '#' + view) window.history.replaceState(null, '', '#' + view);
         }
+
+        window.addEventListener('safezone-role-verified', () => {
+            applyRoleNavigation();
+            switchView(window.location.hash.slice(1) || 'map-monitoring');
+        });
 
         let stationAdminRecords = [];
         let stationAdminFetchSequence = 0;
@@ -486,6 +521,16 @@ window.openLightbox = function(url) {
                 if (error) throw error;
                 if (!data) throw new Error(id ? 'The station could not be updated.' : 'The station could not be created.');
 
+                await window.recordActivityLog?.({
+                    action: id ? 'updated' : 'created',
+                    category: 'stations',
+                    description: `${id ? 'Updated' : 'Created'} station ${data.station_name || stationName}.`,
+                    target_type: 'station',
+                    target_id: data.id,
+                    old_values: id ? { station_name: existingStation?.station_name, station_type: existingStation?.station_type, location_name: existingStation?.location_name } : null,
+                    new_values: { station_name: data.station_name, station_type: data.station_type, location_name: data.location_name }
+                });
+
                 closeStationModal();
                 const savedStationId = String(data.id);
                 stationAdminDeletedIds.delete(savedStationId);
@@ -563,6 +608,15 @@ window.openLightbox = function(url) {
                 if (!Array.isArray(data) || data.length !== 1) {
                     throw new Error('Supabase did not confirm deletion of the selected station. No record was removed.');
                 }
+
+                await window.recordActivityLog?.({
+                    action: 'deleted',
+                    category: 'stations',
+                    description: `Deleted station ${station.station_name || stationId}.`,
+                    target_type: 'station',
+                    target_id: stationId,
+                    old_values: { station_name: station.station_name, station_type: station.station_type, location_name: station.location_name }
+                });
 
                 const deletedStationId = String(stationId);
                 stationAdminDeletedIds.add(deletedStationId);
@@ -896,6 +950,491 @@ window.openLightbox = function(url) {
             })[character]);
         }
 
+        const activityLogState = {
+            page: 1,
+            pageSize: 15,
+            total: 0,
+            totalPages: 1,
+            records: [],
+            loading: false,
+            searchTimer: null,
+            eventsBound: false,
+            realtimeChannel: null
+        };
+
+        function activityLogFunctionUrl() {
+            const baseUrl = typeof SUPABASE_URL !== 'undefined' ? SUPABASE_URL : '';
+            return baseUrl ? `${baseUrl.replace(/\/$/, '')}/functions/v1/activity-log` : '';
+        }
+
+        function activityLogDateBounds() {
+            const filter = document.getElementById('activityLogDateFilter')?.value || 'all';
+            if (filter === 'all') return {};
+
+            const end = new Date();
+            const start = new Date(end);
+            if (filter === 'today') {
+                start.setHours(0, 0, 0, 0);
+            } else if (filter === 'week') {
+                start.setDate(start.getDate() - 7);
+            } else if (filter === 'month') {
+                start.setDate(start.getDate() - 30);
+            } else if (filter === 'custom') {
+                const from = document.getElementById('activityLogFrom')?.value;
+                const to = document.getElementById('activityLogTo')?.value;
+                const bounds = {};
+                if (from) {
+                    const parsedFrom = new Date(`${from}T00:00:00`);
+                    if (!Number.isNaN(parsedFrom.getTime())) bounds.from = parsedFrom.toISOString();
+                }
+                if (to) {
+                    const parsedTo = new Date(`${to}T23:59:59.999`);
+                    if (!Number.isNaN(parsedTo.getTime())) bounds.to = parsedTo.toISOString();
+                }
+                return bounds;
+            }
+            return { from: start.toISOString(), to: end.toISOString() };
+        }
+
+        async function activityLogAccessToken() {
+            const client = window.supabaseClient;
+            if (!client?.auth?.getSession) return null;
+            const { data, error } = await client.auth.getSession();
+            if (error) throw error;
+            return data?.session?.access_token || null;
+        }
+
+        async function recordActivityLog(eventData) {
+            const endpoint = activityLogFunctionUrl();
+            if (!endpoint) return false;
+            try {
+                const token = await activityLogAccessToken();
+                if (!token) return false;
+                const response = await fetch(endpoint, {
+                    method: 'POST',
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                        'Content-Type': 'application/json',
+                        Accept: 'application/json'
+                    },
+                    body: JSON.stringify(eventData || {})
+                });
+                if (!response.ok) {
+                    const payload = await response.json().catch(() => null);
+                    throw new Error(payload?.error || `Activity log write failed (${response.status})`);
+                }
+                if (window.location.hash === '#activity-log') loadActivityLogs();
+                return true;
+            } catch (error) {
+                // Logging must not block the primary report or station action.
+                console.error('[Activity Log] Failed to record activity:', error);
+                return false;
+            }
+        }
+
+        function activityLogDate(value, includeSeconds = false) {
+            if (!value) return '—';
+            const date = typeof parseSupabaseTimestamp === 'function' ? parseSupabaseTimestamp(value) : new Date(value);
+            if (Number.isNaN(date.getTime())) return 'Invalid date';
+            return new Intl.DateTimeFormat('en-US', {
+                dateStyle: 'medium',
+                timeStyle: includeSeconds ? 'medium' : 'short',
+                timeZone: window.SAFEZONE_TIME_ZONE || 'Asia/Manila'
+            }).format(date);
+        }
+
+        function activityLogRoleLabel(value) {
+            const role = String(value || '').trim();
+            return role ? role.charAt(0).toUpperCase() + role.slice(1).toLowerCase() : 'Unknown';
+        }
+
+        function activityLogBadge(value, tone = 'slate') {
+            const tones = {
+                blue: 'bg-blue-50 text-blue-700 ring-blue-600/20',
+                amber: 'bg-amber-50 text-amber-700 ring-amber-600/20',
+                emerald: 'bg-emerald-50 text-emerald-700 ring-emerald-600/20',
+                violet: 'bg-violet-50 text-violet-700 ring-violet-600/20',
+                slate: 'bg-slate-100 text-slate-700 ring-slate-600/20'
+            };
+            return `<span class="inline-flex rounded-full px-2 py-1 text-[11px] font-semibold ring-1 ring-inset ${tones[tone] || tones.slate}">${escapeHtml(value || '—')}</span>`;
+        }
+
+        function activityLogRoleTone(role) {
+            const normalized = String(role || '').toLowerCase();
+            return normalized === 'admin' ? 'blue' : normalized === 'dispatcher' ? 'amber' : normalized === 'responder' ? 'emerald' : 'slate';
+        }
+
+        function activityLogCategoryTone(category) {
+            const normalized = String(category || '').toLowerCase();
+            return normalized.includes('auth') ? 'violet' : normalized.includes('report') ? 'blue' : normalized.includes('station') || normalized.includes('responder') ? 'emerald' : 'slate';
+        }
+
+        function renderActivityLogRows(records) {
+            const body = document.getElementById('activityLogBody');
+            if (!body) return;
+            const uniqueRecords = [];
+            const seen = new Set();
+            (Array.isArray(records) ? records : []).forEach(record => {
+                const key = String(record?.id || `${record?.created_at || ''}-${record?.action || ''}-${record?.actor_id || ''}`);
+                if (seen.has(key)) return;
+                seen.add(key);
+                uniqueRecords.push(record);
+            });
+            activityLogState.records = uniqueRecords;
+
+            if (!uniqueRecords.length) {
+                body.innerHTML = '<tr><td colspan="7" class="px-4 py-12 text-center text-sm text-slate-400">No activity matches the selected filters.</td></tr>';
+                return;
+            }
+
+            body.innerHTML = uniqueRecords.map((record, index) => {
+                const actor = record.actor_name || record.user_name || record.actor_id || 'Unknown user';
+                const description = record.description || record.activity || 'No description recorded';
+                const action = record.action || '—';
+                const category = record.category || '—';
+                return `<tr class="align-top transition hover:bg-slate-50" data-activity-index="${index}">
+                    <td class="whitespace-nowrap px-4 py-4 text-sm text-slate-700">${escapeHtml(activityLogDate(record.created_at))}</td>
+                    <td class="max-w-[180px] px-4 py-4"><p class="truncate text-sm font-semibold text-slate-800" title="${escapeHtml(actor)}">${escapeHtml(actor)}</p><p class="mt-1 truncate text-[11px] text-slate-400" title="${escapeHtml(record.actor_id || '')}">${escapeHtml(record.actor_id || 'No actor ID')}</p></td>
+                    <td class="whitespace-nowrap px-4 py-4">${activityLogBadge(activityLogRoleLabel(record.actor_role || record.role), activityLogRoleTone(record.actor_role || record.role))}</td>
+                    <td class="whitespace-nowrap px-4 py-4 text-sm font-semibold text-slate-700">${escapeHtml(action)}</td>
+                    <td class="whitespace-nowrap px-4 py-4">${activityLogBadge(category, activityLogCategoryTone(category))}</td>
+                    <td class="max-w-[340px] px-4 py-4 text-sm text-slate-600"><p class="line-clamp-2" title="${escapeHtml(description)}">${escapeHtml(description)}</p></td>
+                    <td class="whitespace-nowrap px-4 py-4 text-right"><button type="button" data-activity-details-index="${index}" class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-blue-700 transition hover:border-blue-300 hover:bg-blue-50">Details</button></td>
+                </tr>`;
+            }).join('');
+
+            body.querySelectorAll('[data-activity-details-index]').forEach(button => {
+                button.addEventListener('click', event => {
+                    event.stopPropagation();
+                    openActivityDetails(activityLogState.records[Number(button.dataset.activityDetailsIndex)]);
+                });
+            });
+        }
+
+        function updateActivityLogPagination() {
+            const label = document.getElementById('activityLogPageLabel');
+            const previous = document.getElementById('activityLogPrev');
+            const next = document.getElementById('activityLogNext');
+            const summary = document.getElementById('activityLogSummary');
+            const totalPages = Math.max(1, Number(activityLogState.totalPages) || 1);
+            if (label) label.textContent = `Page ${activityLogState.page} of ${totalPages}`;
+            if (previous) previous.disabled = activityLogState.loading || activityLogState.page <= 1;
+            if (next) next.disabled = activityLogState.loading || activityLogState.page >= totalPages;
+            if (summary) summary.textContent = activityLogState.total ? `${activityLogState.total} entr${activityLogState.total === 1 ? 'y' : 'ies'}` : 'No activity entries';
+        }
+
+        async function loadActivityLogs({ resetPage = false } = {}) {
+            const body = document.getElementById('activityLogBody');
+            if (!body || !isActivityLogAdmin()) return;
+            if (resetPage) activityLogState.page = 1;
+            const errorBox = document.getElementById('activityLogError');
+            const endpoint = activityLogFunctionUrl();
+            if (!endpoint) return;
+
+            activityLogState.loading = true;
+            if (errorBox) errorBox.classList.add('hidden');
+            body.innerHTML = '<tr><td colspan="7" class="px-4 py-10 text-center text-sm text-slate-400">Loading activity...</td></tr>';
+            updateActivityLogPagination();
+            try {
+                const token = await activityLogAccessToken();
+                if (!token) throw new Error('Your secure session is unavailable. Please sign in again.');
+                const params = new URLSearchParams({ page: String(activityLogState.page), pageSize: String(activityLogState.pageSize) });
+                const search = document.getElementById('activityLogSearch')?.value.trim();
+                const role = document.getElementById('activityLogRoleFilter')?.value;
+                const category = document.getElementById('activityLogCategoryFilter')?.value;
+                if (search) params.set('search', search);
+                if (role && role !== 'all') params.set('actorRole', role);
+                if (category && category !== 'all') params.set('category', category);
+                const dates = activityLogDateBounds();
+                if (dates.from) params.set('from', dates.from);
+                if (dates.to) params.set('to', dates.to);
+
+                const response = await fetch(`${endpoint}?${params.toString()}`, {
+                    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
+                });
+                let payload = null;
+                try { payload = await response.json(); } catch (_) { payload = null; }
+                if (!response.ok) throw new Error(payload?.error || `Activity log request failed (${response.status})`);
+
+                activityLogState.total = Number(payload?.total) || 0;
+                activityLogState.totalPages = Math.max(1, Number(payload?.totalPages) || Math.ceil(activityLogState.total / activityLogState.pageSize) || 1);
+                renderActivityLogRows(payload?.activities || payload?.data || []);
+            } catch (error) {
+                console.error('[Activity Log] Failed to load:', error);
+                activityLogState.total = 0;
+                activityLogState.totalPages = 1;
+                body.innerHTML = `<tr><td colspan="7" class="px-4 py-10 text-center text-sm text-red-600">${escapeHtml(error.message || 'Unable to load activity log.')}</td></tr>`;
+                if (errorBox) {
+                    errorBox.textContent = error.message || 'Unable to load activity log.';
+                    errorBox.classList.remove('hidden');
+                }
+            } finally {
+                activityLogState.loading = false;
+                updateActivityLogPagination();
+            }
+        }
+
+        function bindActivityLogEvents() {
+            if (activityLogState.eventsBound || !document.getElementById('activityLogBody')) return;
+            activityLogState.eventsBound = true;
+            const search = document.getElementById('activityLogSearch');
+            const role = document.getElementById('activityLogRoleFilter');
+            const category = document.getElementById('activityLogCategoryFilter');
+            const date = document.getElementById('activityLogDateFilter');
+            const customDates = document.getElementById('activityLogCustomDates');
+            const refresh = () => loadActivityLogs({ resetPage: true });
+            search?.addEventListener('input', () => {
+                window.clearTimeout(activityLogState.searchTimer);
+                activityLogState.searchTimer = window.setTimeout(refresh, 250);
+            });
+            [role, category].forEach(element => element?.addEventListener('change', refresh));
+            date?.addEventListener('change', () => {
+                const custom = date.value === 'custom';
+                customDates?.classList.toggle('hidden', !custom);
+                customDates?.classList.toggle('flex', custom);
+                if (!custom) refresh();
+            });
+            ['activityLogFrom', 'activityLogTo'].forEach(id => document.getElementById(id)?.addEventListener('change', refresh));
+            document.getElementById('activityLogPrev')?.addEventListener('click', () => {
+                if (activityLogState.page > 1) { activityLogState.page -= 1; loadActivityLogs(); }
+            });
+            document.getElementById('activityLogNext')?.addEventListener('click', () => {
+                if (activityLogState.page < activityLogState.totalPages) { activityLogState.page += 1; loadActivityLogs(); }
+            });
+            document.getElementById('activityLogBody')?.addEventListener('click', event => {
+                const row = event.target.closest('tr[data-activity-index]');
+                if (row && !event.target.closest('button')) openActivityDetails(activityLogState.records[Number(row.dataset.activityIndex)]);
+            });
+        }
+
+        function subscribeToActivityLogChanges() {
+            if (activityLogState.realtimeChannel || !window.supabaseClient?.channel) return;
+            activityLogState.realtimeChannel = window.supabaseClient
+                .channel('safezone-activity-log-page')
+                .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'activity_logs' }, () => {
+                    if (window.location.hash === '#activity-log' && isActivityLogAdmin()) loadActivityLogs();
+                })
+                .subscribe();
+        }
+
+        function activityDetailValue(value, emptyText = 'No value recorded.') {
+            if (value === null || value === undefined || value === '') return `<span class="text-slate-400">${escapeHtml(emptyText)}</span>`;
+            if (typeof value === 'object') {
+                const serialized = JSON.stringify(value, null, 2);
+                return `<pre class="max-h-56 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs leading-5 text-slate-700">${escapeHtml(serialized)}</pre>`;
+            }
+            return `<p class="whitespace-pre-wrap break-words text-sm text-slate-700">${escapeHtml(value)}</p>`;
+        }
+
+        function openActivityDetails(record) {
+            if (!record) return;
+            const modal = document.getElementById('activityDetailsModal');
+            const title = document.getElementById('activityDetailsTitle');
+            const content = document.getElementById('activityDetailsContent');
+            if (!modal || !content) return;
+            if (title) title.textContent = record.action || 'Activity Details';
+            const actor = record.actor_name || record.user_name || 'Unknown user';
+            content.innerHTML = `<div class="space-y-5">
+                <div class="grid gap-4 sm:grid-cols-2">
+                    <div><p class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Actor</p><p class="mt-1 text-sm font-semibold text-slate-800">${escapeHtml(actor)}</p></div>
+                    <div><p class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Actor ID</p><p class="mt-1 break-all text-sm text-slate-700">${escapeHtml(record.actor_id || '—')}</p></div>
+                    <div><p class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Role</p><div class="mt-1">${activityLogBadge(activityLogRoleLabel(record.actor_role || record.role), activityLogRoleTone(record.actor_role || record.role))}</div></div>
+                    <div><p class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Created at</p><p class="mt-1 text-sm text-slate-700">${escapeHtml(activityLogDate(record.created_at, true))}</p><p class="mt-1 break-all text-[11px] text-slate-400">Exact value: ${escapeHtml(record.created_at || '—')}</p></div>
+                    <div><p class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Action</p><p class="mt-1 text-sm font-semibold text-slate-700">${escapeHtml(record.action || '—')}</p></div>
+                    <div><p class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Category</p><div class="mt-1">${activityLogBadge(record.category || '—', activityLogCategoryTone(record.category))}</div></div>
+                    <div class="sm:col-span-2"><p class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Target</p><p class="mt-1 text-sm text-slate-700">${escapeHtml(record.target_type || '—')} ${(record.target_id || record.metadata?.target_id || record.metadata?.report_id) ? `· ${escapeHtml(record.target_id || record.metadata?.target_id || record.metadata?.report_id)}` : ''}</p></div>
+                </div>
+                <div class="border-t border-slate-200 pt-4"><p class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Description</p><div class="mt-2">${activityDetailValue(record.description || record.activity)}</div></div>
+            </div>`;
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+            document.body.style.overflow = 'hidden';
+        }
+
+        function closeActivityDetailsModal() {
+            const modal = document.getElementById('activityDetailsModal');
+            if (modal) {
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+            }
+            document.body.style.overflow = '';
+        }
+
+        const dispatcherAccountState = {
+            records: [],
+            eventsBound: false,
+            saving: false
+        };
+
+        function dispatcherAccountsFunctionUrl() {
+            const baseUrl = typeof SUPABASE_URL !== 'undefined' ? SUPABASE_URL : '';
+            return baseUrl ? `${baseUrl.replace(/\/$/, '')}/functions/v1/admin-dispatchers` : '';
+        }
+
+        function dispatcherAccountStatusBadge(isActive) {
+            return isActive
+                ? '<span class="inline-flex rounded-full bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-600/20">Active</span>'
+                : '<span class="inline-flex rounded-full bg-slate-100 px-2 py-1 text-[11px] font-semibold text-slate-600 ring-1 ring-inset ring-slate-600/20">Inactive</span>';
+        }
+
+        function renderDispatcherAccounts(records) {
+            const body = document.getElementById('dispatcherAccountsBody');
+            const status = document.getElementById('dispatcherAccountsStatus');
+            if (!body) return;
+            dispatcherAccountState.records = Array.isArray(records) ? records : [];
+            if (!dispatcherAccountState.records.length) {
+                body.innerHTML = '<tr><td colspan="5" class="px-4 py-12 text-center text-sm text-slate-400">No dispatcher accounts found.</td></tr>';
+                if (status) status.textContent = '0 dispatcher accounts';
+                return;
+            }
+            body.innerHTML = dispatcherAccountState.records.map((account, index) => `<tr class="align-top transition hover:bg-slate-50">
+                <td class="px-4 py-4 text-sm font-semibold text-slate-800">${escapeHtml(account.fullname || '—')}</td>
+                <td class="px-4 py-4"><p class="text-sm font-semibold text-slate-700">${escapeHtml(account.username || '—')}</p><p class="mt-1 text-xs text-slate-500">${escapeHtml(account.email || '—')}</p></td>
+                <td class="px-4 py-4">${activityLogBadge('Dispatcher', 'amber')}</td>
+                <td class="px-4 py-4">${dispatcherAccountStatusBadge(account.is_active !== false)}</td>
+                <td class="px-4 py-4 text-right"><button type="button" data-dispatcher-edit-index="${index}" class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-blue-700 transition hover:border-blue-300 hover:bg-blue-50">Edit</button></td>
+            </tr>`).join('');
+            if (status) status.textContent = `${dispatcherAccountState.records.length} dispatcher account${dispatcherAccountState.records.length === 1 ? '' : 's'}`;
+        }
+
+        async function loadDispatcherAccounts() {
+            const body = document.getElementById('dispatcherAccountsBody');
+            const status = document.getElementById('dispatcherAccountsStatus');
+            const errorBox = document.getElementById('dispatcherAccountsError');
+            if (!body || !isActivityLogAdmin()) return;
+            body.innerHTML = '<tr><td colspan="5" class="px-4 py-10 text-center text-sm text-slate-400">Loading dispatcher accounts...</td></tr>';
+            if (errorBox) errorBox.classList.add('hidden');
+            try {
+                const token = await activityLogAccessToken();
+                if (!token) throw new Error('Your secure session is unavailable. Please sign in again.');
+                const response = await fetch(dispatcherAccountsFunctionUrl(), { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' } });
+                const payload = await response.json().catch(() => null);
+                if (!response.ok) throw new Error(payload?.error || `Unable to load accounts (${response.status})`);
+                renderDispatcherAccounts(payload?.accounts || []);
+            } catch (error) {
+                console.error('[Accounts] Failed to load dispatcher accounts:', error);
+                body.innerHTML = `<tr><td colspan="5" class="px-4 py-10 text-center text-sm text-red-600">${escapeHtml(error.message || 'Unable to load dispatcher accounts.')}</td></tr>`;
+                if (status) status.textContent = 'Unable to load accounts';
+                if (errorBox) { errorBox.textContent = error.message || 'Unable to load dispatcher accounts.'; errorBox.classList.remove('hidden'); }
+            }
+        }
+
+        function openDispatcherAccountModal(account = null) {
+            if (!isActivityLogAdmin()) return;
+            const modal = document.getElementById('dispatcherAccountModal');
+            const title = document.getElementById('dispatcherAccountModalTitle');
+            const id = document.getElementById('dispatcherAccountId');
+            const password = document.getElementById('dispatcherPassword');
+            const passwordLabel = document.getElementById('dispatcherPasswordLabel');
+            const active = document.getElementById('dispatcherIsActive');
+            const error = document.getElementById('dispatcherAccountFormError');
+            if (!modal) return;
+            document.getElementById('dispatcherFullName').value = account?.fullname || '';
+            document.getElementById('dispatcherEmail').value = account?.email || '';
+            document.getElementById('dispatcherUsername').value = account?.username || '';
+            id.value = account?.id || '';
+            password.value = '';
+            document.getElementById('dispatcherConfirmPassword').value = '';
+            active.checked = account ? account.is_active !== false : true;
+            title.textContent = account ? 'Edit Dispatcher Account' : 'Create Dispatcher Account';
+            password.required = !account;
+            passwordLabel.textContent = account ? 'New Password (optional)' : 'Password';
+            error.classList.add('hidden');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+            document.body.style.overflow = 'hidden';
+        }
+
+        function closeDispatcherAccountModal() {
+            const modal = document.getElementById('dispatcherAccountModal');
+            if (modal) { modal.classList.add('hidden'); modal.classList.remove('flex'); }
+            document.body.style.overflow = '';
+        }
+
+        async function saveDispatcherAccount(event) {
+            event.preventDefault();
+            if (dispatcherAccountState.saving || !isActivityLogAdmin()) return;
+            const id = document.getElementById('dispatcherAccountId').value;
+            const password = document.getElementById('dispatcherPassword').value;
+            const confirmPassword = document.getElementById('dispatcherConfirmPassword').value;
+            const errorBox = document.getElementById('dispatcherAccountFormError');
+            const button = document.getElementById('dispatcherAccountSubmit');
+            if (password !== confirmPassword) {
+                errorBox.textContent = 'Passwords do not match.';
+                errorBox.classList.remove('hidden');
+                return;
+            }
+            dispatcherAccountState.saving = true;
+            button.disabled = true;
+            button.textContent = 'Saving...';
+            errorBox.classList.add('hidden');
+            try {
+                const token = await activityLogAccessToken();
+                if (!token) throw new Error('Your secure session is unavailable. Please sign in again.');
+                const payload = {
+                    action: id ? 'update' : 'create',
+                    id: id ? Number(id) : undefined,
+                    fullname: document.getElementById('dispatcherFullName').value.trim(),
+                    email: document.getElementById('dispatcherEmail').value.trim(),
+                    username: document.getElementById('dispatcherUsername').value.trim(),
+                    password: password || undefined,
+                    confirmPassword: confirmPassword || undefined,
+                    is_active: document.getElementById('dispatcherIsActive').checked
+                };
+                const response = await fetch(dispatcherAccountsFunctionUrl(), {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const result = await response.json().catch(() => null);
+                if (!response.ok) throw new Error(result?.error || `Unable to save account (${response.status})`);
+                closeDispatcherAccountModal();
+                await loadDispatcherAccounts();
+            } catch (error) {
+                console.error('[Accounts] Failed to save dispatcher account:', error);
+                errorBox.textContent = error.message || 'Unable to save dispatcher account.';
+                errorBox.classList.remove('hidden');
+            } finally {
+                dispatcherAccountState.saving = false;
+                button.disabled = false;
+                button.textContent = 'Save Account';
+            }
+        }
+
+        function bindDispatcherAccountEvents() {
+            if (dispatcherAccountState.eventsBound) return;
+            dispatcherAccountState.eventsBound = true;
+            document.getElementById('createDispatcherButton')?.addEventListener('click', () => openDispatcherAccountModal());
+            document.getElementById('refreshDispatcherAccounts')?.addEventListener('click', loadDispatcherAccounts);
+            document.getElementById('dispatcherAccountForm')?.addEventListener('submit', saveDispatcherAccount);
+            document.getElementById('dispatcherAccountsBody')?.addEventListener('click', event => {
+                const button = event.target.closest('[data-dispatcher-edit-index]');
+                if (button) openDispatcherAccountModal(dispatcherAccountState.records[Number(button.dataset.dispatcherEditIndex)]);
+            });
+        }
+
+        window.loadActivityLogs = loadActivityLogs;
+        window.recordActivityLog = recordActivityLog;
+        window.openActivityDetails = openActivityDetails;
+        window.closeActivityDetailsModal = closeActivityDetailsModal;
+        window.loadDispatcherAccounts = loadDispatcherAccounts;
+        window.openDispatcherAccountModal = openDispatcherAccountModal;
+        window.closeDispatcherAccountModal = closeDispatcherAccountModal;
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', () => {
+                applyRoleNavigation();
+                bindActivityLogEvents();
+                bindDispatcherAccountEvents();
+                subscribeToActivityLogChanges();
+            }, { once: true });
+        } else {
+            applyRoleNavigation();
+            bindActivityLogEvents();
+            bindDispatcherAccountEvents();
+            subscribeToActivityLogChanges();
+        }
+
         function callRecordTimestamp(record) {
             const value = record?.received_at || record?.created_at || record?.timestamp;
             if (!value) return null;
@@ -1044,7 +1583,7 @@ window.openLightbox = function(url) {
 
         function normalizeReportStatus(status) {
             const value = String(status || '').toLowerCase().trim();
-            if (value === 'en_route' || value === 'en route' || value === 'en-route') return 'EN ROUTE';
+            if (value === 'en_route' || value === 'en route' || value === 'en-route' || value === 'assigned') return 'RESPONDING';
             if (value.includes('respond')) return 'RESPONDING';
             if (value.includes('resolve') || value === 'completed') return 'RESOLVED';
             if (value.includes('cancel')) return 'CANCELLED';
@@ -1434,11 +1973,10 @@ window.openLightbox = function(url) {
                 address: _selectedLocationAddress || null,
                 device_id: 'ADMIN',
                 created_at: new Date().toISOString(),
-                // The Create Report form is the administrator's confirmation
-                // step, so persist the database value for the assigned stage.
-                // Existing `active` incidents remain supported by the map
-                // workflow and are not migrated here.
-                status: 'assigned'
+                // New reports must wait for an explicit admin confirmation.
+                // Keep this value aligned with the map workflow and the
+                // incidents table status contract.
+                status: 'active'
             };
             try {
                 let result = await window.supabaseClient
@@ -1459,9 +1997,18 @@ window.openLightbox = function(url) {
                 const { data, error } = result;
                                if (error) throw error;
                 if (!data) throw new Error('The report could not be submitted.');
-                if (String(data.status || '').toLowerCase().trim() !== 'assigned') {
-                    throw new Error(`The database saved incident status "${data.status || '-'}" instead of "assigned".`);
+                if (String(data.status || '').toLowerCase().trim() !== 'active') {
+                    throw new Error(`The database saved incident status "${data.status || '-'}" instead of "active".`);
                 }
+
+                await window.recordActivityLog?.({
+                    action: 'created',
+                    category: 'reports',
+                    description: `Created a ${data.category || record.category || 'incident'} report.`,
+                    target_type: 'incident',
+                    target_id: data.id,
+                    new_values: { category: data.category, status: data.status, description: data.description }
+                });
 
                 closeCreateReportModal();
                 await loadReportRecords();
@@ -1590,7 +2137,7 @@ window.openLightbox = function(url) {
                 </dl>
                 ${workflowAction ? `
                     <div class="mt-5 flex justify-end border-t border-slate-200 pt-4">
-                        <button type="button" data-report-workflow-id="${escapeHtml(report.id)}" onclick="window.advanceReportWorkflow('${escapeHtml(report.id)}')" class="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-60">${escapeHtml(workflowAction.label)}</button>
+                        <button type="button" data-report-workflow-id="${escapeHtml(report.id)}" ${workflowAction.disabled ? 'disabled aria-disabled="true" title="This report is already confirmed"' : `onclick="window.advanceReportWorkflow('${escapeHtml(report.id)}')"`} class="rounded-lg ${workflowAction.disabled ? 'bg-slate-500' : 'bg-emerald-600 hover:bg-emerald-500'} px-4 py-2 text-sm font-semibold text-white transition disabled:cursor-not-allowed disabled:opacity-60">${escapeHtml(workflowAction.label)}</button>
                     </div>
                 ` : ''}`;
 

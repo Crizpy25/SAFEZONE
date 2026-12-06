@@ -3,10 +3,11 @@
 :root {
   --safezone-navy: #1E3A5F;
   --safezone-blue: #2563A6;
-  --safezone-bg: #F4F6F9;
+  --safezone-bg: #F1F5F9;
+  --safezone-surface: #FFFFFF;
   --safezone-text: #263445;
   --safezone-muted: #64748B;
-  --safezone-border: #E2E8F0;
+  --safezone-border: #CBD5E1;
   --safezone-green: #15803D;
   --safezone-orange: #C2410C;
   --safezone-red: #C62828;
@@ -31,9 +32,20 @@ nav.fixed ul a.bg-gray-600 { background: var(--safezone-blue) !important; border
 nav.fixed .nav-label { white-space: nowrap; }
 nav.fixed img[src*=".png"] { filter: none; }
 
+/* Keep every sidebar icon in the same fixed-size box. */
+nav.fixed ul a .sidebar-nav-icon {
+  display: block;
+  width: 1.5rem !important;
+  height: 1.5rem !important;
+  min-width: 1.5rem;
+  min-height: 1.5rem;
+  flex: 0 0 1.5rem;
+  object-fit: contain;
+}
+
 main { background: var(--safezone-bg) !important; }
 main h1 { color: var(--safezone-text) !important; letter-spacing: -.025em; }
-main [class*="bg-slate-50/95"], main [class*="bg-white/90"] { background: white !important; backdrop-filter: none !important; }
+main [class*="bg-slate-50/95"], main [class*="bg-white/90"] { background: var(--safezone-surface) !important; backdrop-filter: none !important; }
 main section, main aside, main [class*="rounded-xl"], main [class*="rounded-lg"] { box-shadow: none !important; }
 
 .app-topbar { display: none; }
@@ -78,7 +90,8 @@ main section, main aside, main [class*="rounded-xl"], main [class*="rounded-lg"]
 #view-map-monitoring .map-monitoring-shell { height: 100%; min-height: 560px; }
 #view-map-monitoring .map-monitoring-shell > div { position: relative; height: 100%; min-height: 560px; }
 #map { position: absolute; inset: 0; width: 100% !important; height: 100% !important; min-height: 560px; border: 1px solid var(--safezone-border); border-radius: 8px; background: #EDF2F7; }
-.notification-card { border: 1px solid var(--safezone-border) !important; border-radius: 8px !important; background: white !important; box-shadow: none !important; }
+#mapAnalyticsBar { left: 50%; right: auto; bottom: .75rem; width: 15rem; transform: translateX(-50%); }
+.notification-card { border: 1px solid var(--safezone-border) !important; border-radius: 8px !important; background: var(--safezone-surface) !important; box-shadow: none !important; }
 .notification-card.selected { border-color: #93B4D6 !important; background: #EFF6FF !important; box-shadow: none !important; }
 #mapLegendPanel, #view-map-monitoring [class*="absolute"] button { box-shadow: none !important; }
 #notificationPanel { box-shadow: 0 16px 40px rgba(15, 23, 42, .20) !important; }
@@ -93,27 +106,39 @@ table td { color: var(--safezone-text); }
 table tbody tr { transition: background 120ms ease; }
 input, select, textarea { border-radius: 8px !important; }
 
+/* Report management row separators */
+#view-reports #output > div.divide-y > article + article {
+  border-top-width: 2px;
+  border-top-color: var(--safezone-border);
+}
+#view-agencies #stationAdminRows > tr + tr {
+  border-top-width: 3px;
+  border-top-color: var(--safezone-border);
+}
+#view-agencies #stationAdminRows > tr + tr > td {
+  border-top: 3px solid var(--safezone-border) !important;
+}
 /* Dashboard cards and tables */
 #view-dashboard section,
 #view-dashboard #analyticsKpis > article {
-  border: 2px solid #94A3B8 !important;
+  border: 1px solid var(--safezone-border) !important;
 }
 #view-dashboard section > .border-b {
-  border-bottom: 2px solid #94A3B8 !important;
+  border-bottom: 1px solid var(--safezone-border) !important;
 }
 #view-dashboard table {
-  border: 2px solid #94A3B8 !important;
+  border: 1px solid var(--safezone-border) !important;
 }
 #view-dashboard table th,
 #view-dashboard table td {
-  border-color: #94A3B8 !important;
+  border-color: var(--safezone-border) !important;
 }
 
 /* Dashboard presentation */
 #view-dashboard > div:first-child {
-  background: #F8FAFC !important;
-  border-color: #CBD5E1 !important;
-  box-shadow: 0 10px 28px rgba(15, 23, 42, .08) !important;
+  background: var(--safezone-surface) !important;
+  border-color: var(--safezone-border) !important;
+  box-shadow: 0 8px 24px rgba(30, 58, 95, .07) !important;
 }
 #view-dashboard > div:first-child > div:first-child {
   align-items: flex-end;
@@ -131,8 +156,8 @@ input, select, textarea { border-radius: 8px !important; }
 #view-dashboard #analyticsKpis > article,
 #view-dashboard section {
   min-width: 0;
-  border-color: #94A3B8 !important;
-  box-shadow: 0 4px 14px rgba(15, 23, 42, .06) !important;
+  border-color: var(--safezone-border) !important;
+  box-shadow: 0 4px 14px rgba(30, 58, 95, .06) !important;
 }
 #view-dashboard #analyticsKpis > article {
   min-height: 6.5rem;
@@ -212,7 +237,7 @@ input, select, textarea { border-radius: 8px !important; }
 }
 #view-dashboard #analyticsLocationSummary > article {
   min-width: 0;
-  background: #FFFFFF;
+  background: var(--safezone-surface);
 }
 #view-dashboard #analyticsLocationSummary > article p {
   color: #334155 !important;
@@ -258,7 +283,7 @@ input, select, textarea { border-radius: 8px !important; }
 }
 
 /* Authentication */
-body.auth-page { min-height: 100vh; background: linear-gradient(135deg,#EEF3F8 0%,#F8FAFC 65%,#EAF1F8 100%) !important; }
+body.auth-page { min-height: 100vh; background: linear-gradient(135deg,#E8F0F7 0%,#F1F5F9 65%,#E2ECF5 100%) !important; }
 body.auth-page::before { background: transparent; backdrop-filter: none; }
 .auth-shell { width: 100%; min-height: 100vh; display: grid; grid-template-columns: minmax(260px, 44%) 1fr; }
 .auth-brand-panel { display:flex; flex-direction:column; justify-content:center; padding: clamp(32px,6vw,72px); background: var(--safezone-navy); color:white; }
@@ -279,6 +304,8 @@ body.auth-page::before { background: transparent; backdrop-filter: none; }
   .app-topbar span { font-size:14px;font-weight:700;color:var(--safezone-navy); }
   #view-map-monitoring { height: calc(100vh - 6rem); min-height: 560px; }
   #view-map-monitoring .map-monitoring-shell { height: 100% !important; min-height: 560px; }
+  #mapAnalyticsBar { left: 50%; right: auto; bottom: .75rem; width: min(15rem, calc(100% - 1.5rem)); transform: translateX(-50%); }
+  #mapLegendPanel { bottom: 4.75rem !important; }
 }
 
 @media (max-width: 640px) {
@@ -298,4 +325,7 @@ body.auth-page::before { background: transparent; backdrop-filter: none; }
 
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior:auto !important; transition:none !important; animation:none !important; }
+}
+.sidebar-nav-icon {
+    filter: brightness(0) invert(1);
 }

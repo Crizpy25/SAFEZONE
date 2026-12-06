@@ -1,0 +1,16 @@
+project_id = "zjedyulcrxcttbukbynh"
+
+[functions.activity-log]
+# The function verifies the Supabase access token and admin role itself.
+# Disabling gateway JWT verification lets unauthenticated CORS preflight
+# requests reach the function; GET requests still require a valid admin token.
+verify_jwt = false
+
+[functions.admin-dispatchers]
+# Authentication and administrator authorization are checked inside the function.
+verify_jwt = false
+
+[functions.dispatcher-auth]
+# The function validates the custom public.admins account and creates the
+# Supabase Auth session server-side.
+verify_jwt = false

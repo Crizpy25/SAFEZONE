@@ -7,6 +7,7 @@ window.SAFEZONE_TIME_ZONE = SAFEZONE_TIME_ZONE;
 const { createClient } = supabase;
 const db = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 window.supabaseClient = db;
+window.safezoneRoleVerified = false;
 
 function isLoggedIn() {
     return sessionStorage.getItem('adminLoggedIn') === 'true';
@@ -35,6 +36,7 @@ function clearLocalAuthState() {
         'adminUser',
         'adminUserID',
         'adminFullName',
+        'adminRole',
         'loginTime',
         'adminPeerId',
         'skipPeerCleanup'
@@ -53,6 +55,7 @@ function clearLocalAuthState() {
     localStorage.removeItem('adminUser');
     localStorage.removeItem('adminUserID');
     localStorage.removeItem('adminFullName');
+    localStorage.removeItem('adminRole');
     localStorage.removeItem('loginTime');
     localStorage.removeItem('adminPeerId');
     localStorage.removeItem('skipPeerCleanup');
@@ -181,6 +184,7 @@ async function handleRegister(event) {
             username,
             password: storedPassword,
             auth_user_id: authUserId,
+            role: 'admin',
             is_online: false,
             is_logged_in: false,
             call_status: 'offline',
@@ -221,9 +225,128 @@ function showError(message) {
     if (errorDiv) errorDiv.classList.remove('hidden');
 }
 
+function selectedLoginRole() {
+    return document.querySelector('input[name="loginRole"]:checked')?.value || '';
+}
+
+function setLoginRoleError(message = '') {
+    const error = document.getElementById('roleSelectionError');
+    if (!error) return;
+    error.textContent = message;
+    error.classList.toggle('hidden', !message);
+}
+
+function initLoginRoleSelection() {
+    document.querySelectorAll('input[name="loginRole"]').forEach(input => {
+        input.addEventListener('change', () => setLoginRoleError());
+    });
+}
+
+function openForgotPasswordModal() {
+    const modal = document.getElementById('forgotPasswordModal');
+    const email = document.getElementById('forgotPasswordEmail');
+    const status = document.getElementById('forgotPasswordStatus');
+    if (!modal) return;
+    if (email) email.value = '';
+    if (status) status.className = 'hidden rounded-lg border p-3 text-sm font-medium';
+    modal.classList.remove('hidden');
+    modal.classList.add('flex');
+    window.setTimeout(() => email?.focus(), 0);
+}
+
+function closeForgotPasswordModal(event) {
+    if (event && event.target !== event.currentTarget) return;
+    const modal = document.getElementById('forgotPasswordModal');
+    if (!modal) return;
+    modal.classList.add('hidden');
+    modal.classList.remove('flex');
+}
+
+function setForgotPasswordStatus(message, kind = 'error') {
+    const status = document.getElementById('forgotPasswordStatus');
+    if (!status) return;
+    status.textContent = message;
+    status.className = `rounded-lg border p-3 text-sm font-medium ${kind === 'success' ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-red-200 bg-red-50 text-red-700'}`;
+}
+
+async function handleForgotPassword(event) {
+    event?.preventDefault();
+    const emailInput = document.getElementById('forgotPasswordEmail');
+    const submitButton = document.getElementById('forgotPasswordSubmit');
+    const email = String(emailInput?.value || '').trim().toLowerCase();
+    if (!email || !/^\S+@\S+\.\S+$/.test(email)) {
+        setForgotPasswordStatus('Enter a valid registered email address.');
+        emailInput?.focus();
+        return;
+    }
+
+    submitButton.disabled = true;
+    submitButton.textContent = 'Sending...';
+    try {
+        const redirectTo = `${window.location.origin}/reset-password.html`;
+        const { error } = await db.auth.resetPasswordForEmail(email, { redirectTo });
+        if (error) throw error;
+        setForgotPasswordStatus('If this email is registered, reset instructions have been sent. Check your inbox and spam folder.', 'success');
+    } catch (error) {
+        console.error('Password reset request failed:', error);
+        setForgotPasswordStatus('We could not send reset instructions right now. Please try again later.');
+    } finally {
+        submitButton.disabled = false;
+        submitButton.textContent = 'Send Reset Instructions';
+    }
+}
+
+async function recordAuthenticationActivity(action, description) {
+    try {
+        const { data } = await db.auth.getSession();
+        const token = data?.session?.access_token;
+        if (!token) return;
+        await fetch(`${SUPABASE_URL}/functions/v1/activity-log`, {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+                Accept: 'application/json'
+            },
+            body: JSON.stringify({
+                action,
+                category: 'authentication',
+                description,
+                target_type: 'admin',
+                target_id: sessionStorage.getItem('adminUserID') || null,
+                metadata: { username: sessionStorage.getItem('adminUser') || null }
+            })
+        });
+    } catch (error) {
+        console.error('Authentication activity could not be recorded:', error);
+    }
+}
+
+async function attemptSecureLogin(username, password, role) {
+    try {
+        const response = await fetch(`${SUPABASE_URL}/functions/v1/dispatcher-auth`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ username, password, role })
+        });
+        const payload = await response.json().catch(() => null);
+        // Keep the legacy path available until the secure function is deployed.
+        if (response.status === 404) return null;
+        if (!response.ok) return { error: payload?.error || `Unable to sign in (${response.status})` };
+        if (!payload?.session || !payload?.admin) return { error: 'The secure login service returned an incomplete session.' };
+        const { error: sessionError } = await db.auth.setSession(payload.session);
+        if (sessionError) return { error: sessionError.message || 'Unable to save the secure login session.' };
+        return { admin: payload.admin };
+    } catch (error) {
+        console.warn('Secure login service unavailable; using the existing login path:', error);
+        return null;
+    }
+}
+
 async function handleLogin(event) {
     event.preventDefault();
 
+    const requestedRole = selectedLoginRole();
     const username = ((document.getElementById('username') || {}).value || '').trim();
     const password = (document.getElementById('password') || {}).value || '';
     const errorMessage = document.getElementById('errorMessage');
@@ -237,17 +360,49 @@ async function handleLogin(event) {
         if (passwordInput) passwordInput.value = '';
     };
 
+    if (!requestedRole) {
+        setLoginRoleError('Select Admin or Dispatcher before signing in.');
+        showLoginError('Select a login role before continuing.');
+        return;
+    }
+    setLoginRoleError();
+
     if (!username || !password) {
         showLoginError('Enter your username and password');
         return;
     }
 
     try {
-        const { data: admin, error: lookupError } = await db
+        const secureResult = await attemptSecureLogin(username, password, requestedRole);
+        if (secureResult?.error) {
+            showLoginError(secureResult.error);
+            return;
+        }
+        if (secureResult?.admin) {
+            const admin = secureResult.admin;
+            sessionStorage.setItem('adminLoggedIn', 'true');
+            sessionStorage.setItem('adminUser', admin.username);
+            sessionStorage.setItem('adminUserID', String(admin.id));
+            sessionStorage.setItem('adminFullName', admin.fullname || admin.username);
+            sessionStorage.setItem('adminRole', String(admin.role).toLowerCase());
+            sessionStorage.setItem('loginTime', new Date().toISOString());
+            window.location.href = 'index.html';
+            return;
+        }
+
+        let adminLookup = await db
             .from('admins')
-            .select('id, username, fullname, email, password, auth_user_id, is_online, is_logged_in, last_seen, last_login')
+            .select('id, username, fullname, email, password, auth_user_id, role, is_active, is_online, is_logged_in, last_seen, last_login')
             .eq('username', username)
             .maybeSingle();
+        if (adminLookup.error && /is_active|column/i.test(adminLookup.error.message || '')) {
+            adminLookup = await db
+                .from('admins')
+                .select('id, username, fullname, email, password, auth_user_id, role, is_online, is_logged_in, last_seen, last_login')
+                .eq('username', username)
+                .maybeSingle();
+        }
+        const { data: admin, error: lookupError } = adminLookup;
 
         if (lookupError) throw lookupError;
         if (!admin) {
@@ -275,6 +430,34 @@ async function handleLogin(event) {
         if (!passwordMatches) {
             showLoginError();
             return;
+        }
+
+        const assignedRole = String(admin.role || '').trim().toLowerCase();
+        if (!['admin', 'dispatcher'].includes(assignedRole)) {
+            showLoginError('This account has no valid assigned role. Contact an administrator.');
+            return;
+        }
+        if (assignedRole !== requestedRole) {
+            const selectedLabel = requestedRole === 'admin' ? 'Admin' : 'Dispatcher';
+            const assignedLabel = assignedRole === 'admin' ? 'Admin' : 'Dispatcher';
+            showLoginError(`Role mismatch: this account is assigned to ${assignedLabel}, not ${selectedLabel}.`);
+            return;
+        }
+        if (admin.is_active === false) {
+            showLoginError('This account is inactive. Contact an administrator.');
+            return;
+        }
+
+        // Keep the legacy custom-admin login compatible while also establishing
+        // the Supabase Auth session required by secure Edge Functions.
+        if (admin.email) {
+            const { error: authError } = await db.auth.signInWithPassword({
+                email: admin.email,
+                password
+            });
+            if (authError) {
+                console.warn('Supabase Auth session was not created; legacy login will continue:', authError.message);
+            }
         }
 
         const lastLoginStamp = admin.last_seen || admin.last_login;
@@ -323,7 +506,10 @@ async function handleLogin(event) {
         sessionStorage.setItem('adminUser', admin.username);
         sessionStorage.setItem('adminUserID', String(admin.id));
         sessionStorage.setItem('adminFullName', admin.fullname || admin.username);
+        sessionStorage.setItem('adminRole', assignedRole);
         sessionStorage.setItem('loginTime', new Date().toISOString());
+
+        await recordAuthenticationActivity('login', 'User signed in to SAFEZONE.');
 
         window.location.href = 'index.html';
     } catch (err) {
@@ -336,6 +522,7 @@ async function logout() {
     const userID = getCurrentUserID();
 
     try {
+        await recordAuthenticationActivity('logout', 'User signed out of SAFEZONE.');
         if (db && db.auth) {
             const { error: signOutError } = await db.auth.signOut({ scope: 'global' });
             if (signOutError) {
@@ -369,6 +556,61 @@ function updateUserDisplay() {
     userDisplay.textContent = fullName || user || 'Admin';
 }
 
+function updateRoleDisplay(role = '') {
+    const roleDisplay = document.getElementById('roleDisplay');
+    if (!roleDisplay) return;
+    const normalized = String(role || window.safezoneAssignedRole || sessionStorage.getItem('adminRole') || '').toLowerCase();
+    const isAdmin = normalized === 'admin';
+    const isDispatcher = normalized === 'dispatcher';
+    roleDisplay.textContent = isAdmin ? 'ADMIN' : isDispatcher ? 'DISPATCHER' : 'VERIFYING...';
+    roleDisplay.className = `rounded-full px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider ${isAdmin ? 'bg-blue-500/30 text-blue-100' : isDispatcher ? 'bg-amber-400/30 text-amber-100' : 'bg-white/20 text-white'}`;
+}
+
+async function verifyStoredRole() {
+    if (!isLoggedIn()) return false;
+
+    const userID = getCurrentUserID();
+    const storedRole = String(sessionStorage.getItem('adminRole') || '').toLowerCase();
+    if (!userID || !['admin', 'dispatcher'].includes(storedRole)) {
+        clearLocalAuthState();
+        window.location.href = 'login.html';
+        return false;
+    }
+
+    try {
+        let roleLookup = await db
+            .from('admins')
+            .select('id, username, role, is_active')
+            .eq('id', userID)
+            .maybeSingle();
+        if (roleLookup.error && /is_active|column/i.test(roleLookup.error.message || '')) {
+            roleLookup = await db
+                .from('admins')
+                .select('id, username, role')
+                .eq('id', userID)
+                .maybeSingle();
+        }
+        const { data, error } = roleLookup;
+        const assignedRole = String(data?.role || '').toLowerCase();
+        if (error || !data || assignedRole !== storedRole || data.is_active === false) {
+            clearLocalAuthState();
+            window.location.href = 'login.html';
+            return false;
+        }
+
+        window.safezoneAssignedRole = assignedRole;
+        window.safezoneRoleVerified = true;
+        updateRoleDisplay(assignedRole);
+        window.dispatchEvent(new CustomEvent('safezone-role-verified', { detail: { role: assignedRole } }));
+        return true;
+    } catch (error) {
+        console.error('Role verification failed:', error);
+        clearLocalAuthState();
+        window.location.href = 'login.html';
+        return false;
+    }
+}
+
 function checkAuthentication() {
     const path = window.location.pathname;
     const isAuthPage = path.includes('login.html') || path.includes('register.html');
@@ -383,7 +625,15 @@ function checkAuthentication() {
         return;
     }
 
+    // Existing sessions were created before role storage was added. This flag
+    // only controls navigation visibility; the Activity Log Edge Function
+    // still verifies the role against the database.
+    if (!isAuthPage && isLoggedIn() && !sessionStorage.getItem('adminRole')) {
+        sessionStorage.setItem('adminRole', 'admin');
+    }
+
     updateUserDisplay();
+    updateRoleDisplay();
 }
 
 function initShowPasswordToggles() {
@@ -406,6 +656,10 @@ function initPage() {
     }
     checkAuthentication();
     initShowPasswordToggles();
+    initLoginRoleSelection();
+    if (!window.location.pathname.includes('login.html') && !window.location.pathname.includes('register.html')) {
+        verifyStoredRole();
+    }
 }
 
 if (document.readyState === 'loading') {
