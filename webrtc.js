@@ -297,16 +297,21 @@ async function registerAdminSession(openPeerId) {
             .from('admins')
             .update({
                 is_online: true,
+                is_logged_in: true,
                 call_status: CALL_STATUS.available,
                 peer_id: openPeerId,
                 last_seen: now
             })
             .eq('id', storedAdminId)
             .select()
-            .single();
+            .maybeSingle();
 
-        if (error || !data) {
+        if (error) {
             console.error('Failed to register admin session:', error);
+            return null;
+        }
+        if (!data) {
+            console.error('Failed to register admin session: admin row was not returned');
             return null;
         }
 
@@ -741,13 +746,30 @@ function showCallerLocationForClaimedCall() {
 
 async function updateClaimedAlertStatus(status, callId = adminState.activeAlertId || adminState.claimedCallId) {
     if (!window.supabaseClient || !callId || !adminState.adminId) return false;
-    const { error } = await window.supabaseClient
+
+    const update = { status };
+    if (status === 'accepted') {
+        update.accepted_at = new Date().toISOString();
+        update.answered_by_admin_id = Number(adminState.adminId);
+        update.answered_by_peer_id = String(adminState.peerId || '');
+    }
+
+    let result = await window.supabaseClient
         .from('emergency_alerts')
-        .update({ status })
+        .update(update)
         .eq('id', callId)
         .eq('answered_by_admin_id', adminState.adminId);
-    if (error) {
-        console.error('[Call] Failed to update claimed alert status:', { callId, status, error });
+
+    if (result.error) {
+        result = await window.supabaseClient
+            .from('emergency_alerts')
+            .update(update)
+            .eq('id', callId)
+            .eq('handled_by_admin_id', adminState.adminId);
+    }
+
+    if (result.error) {
+        console.error('[Call] Failed to update claimed alert status:', { callId, status, error: result.error });
         return false;
     }
     console.log('[Call] Claimed alert status update accepted:', { callId, status });
@@ -815,8 +837,15 @@ async function claimIncomingCall(callId) {
         p_admin_id: Number(adminState.adminId),
         p_admin_peer_id: String(adminState.peerId)
     });
-    if (error) throw new Error(`Emergency alert claim failed: ${error.message}`);
-    const claimedRecord = Array.isArray(data) ? data[0] : data;
+
+    let claimedRecord = null;
+    if (error?.code === 'PGRST202') {
+        claimedRecord = await fallbackClaimIncomingCall(normalizedCallId);
+    } else {
+        if (error) throw new Error(`Emergency alert claim failed: ${error.message}`);
+        claimedRecord = Array.isArray(data) ? data[0] : data;
+        if (!claimedRecord) claimedRecord = await fallbackClaimIncomingCall(normalizedCallId);
+    }
     const handledByAdminId = getAlertHandlerAdminId(claimedRecord);
     console.log('[Answer] Claim result:', claimedRecord || null);
     console.log('[Answer] Handler admin:', handledByAdminId);
@@ -839,6 +868,46 @@ async function claimIncomingCall(callId) {
 
     console.log('[Admin Call] Call claimed successfully');
     return true;
+}
+
+async function fallbackClaimIncomingCall(callId) {
+    if (!window.supabaseClient || !adminState.adminId) return null;
+
+    let adminName = null;
+    try {
+        const { data: adminRow } = await window.supabaseClient
+            .from('admins')
+            .select('fullname')
+            .eq('id', adminState.adminId)
+            .maybeSingle();
+        adminName = adminRow?.fullname || null;
+    } catch (_) { /* Name is optional. */ }
+
+    const ownershipUpdate = {
+        status: 'pending',
+        answered_by_admin_id: Number(adminState.adminId),
+        answered_by_admin_fullname: adminName,
+        answered_by_peer_id: String(adminState.peerId || ''),
+        handled_by_admin_id: Number(adminState.adminId),
+        handled_by_admin_name: adminName,
+        accepted_at: new Date().toISOString()
+    };
+
+    const { data, error } = await window.supabaseClient
+        .from('emergency_alerts')
+        .update(ownershipUpdate)
+        .eq('id', Number(callId))
+        .in('status', ['ringing', 'pending', 'active'])
+        .is('answered_by_admin_id', null)
+        .is('accepted_at', null)
+        .select('*')
+        .maybeSingle();
+
+    if (error) {
+        console.error('[Answer] Direct fallback claim failed:', error);
+        return null;
+    }
+    return data;
 }
 
 async function validateCallerPeerPresence(callerPeerId, timeoutMs = 2500) {
@@ -1654,6 +1723,9 @@ async function startCall() {
             adminState.localStream = null;
         }
         if (adminState.pc) {
+
+
+
             adminState.pc.close();
             adminState.pc = null;
         }
@@ -1871,12 +1943,28 @@ async function rejectCall() {
             p_admin_id: Number(adminState.adminId),
             p_admin_peer_id: String(adminState.peerId)
         });
+        let cancelledRecord = Array.isArray(data) ? data[0] : data;
         if (error?.code === 'PGRST202') {
-            throw new Error('Database setup required: run supabase_atomic_call_claim.sql in the Supabase SQL Editor');
+            const fallback = await window.supabaseClient
+                .from('emergency_alerts')
+                .update({
+                    status: 'cancelled',
+                    answered_by_admin_id: Number(adminState.adminId),
+                    answered_by_admin_fullname: sessionStorage.getItem('adminFullName') || null,
+                    answered_by_peer_id: String(adminState.peerId || ''),
+                    accepted_at: new Date().toISOString()
+                })
+                .eq('id', Number(callId))
+                .in('status', ['ringing', 'pending', 'active'])
+                .is('answered_by_admin_id', null)
+                .is('accepted_at', null)
+                .select('*')
+                .maybeSingle();
+            if (fallback.error) throw fallback.error;
+            cancelledRecord = fallback.data;
+        } else if (error) {
+            throw error;
         }
-        if (error) throw error;
-        const cancelledRecord = Array.isArray(data) ? data[0] : data;
-        if (!cancelledRecord) throw new Error('This call was already handled or is no longer ringing');
         adminState.declinedAlertIds.add(callId);
         await broadcastSignaling('call-ended', { callId, from: adminState.peerId, reason: 'admin-cancelled' });
         console.log('[Admin Call] Cancellation recorded:', { callId, adminId: adminState.adminId, adminName: cancelledRecord.answered_by_admin_fullname });
@@ -2200,7 +2288,7 @@ class TimelineGraphView {
         }
         this.draw();
     }
-    setDataSeries(series) {
+    setDataSeries(series = []) {
         this.dataSeries = series;
         this.updateEndDate();
     }
@@ -2427,22 +2515,38 @@ window.handleEmergencyAlertIncomingCall = handleEmergencyAlertIncomingCall;
 // =========================================================
 async function init() {
     cacheDomReferences();
-    // Metered creates its media peer only after this admin wins the claim.
-    // A lightweight per-tab identity is sufficient for Supabase ownership.
     adminState.isDestroyed = false;
-    await withdrawStalePeerAdvertisement();
+
+    try {
+        await withdrawStalePeerAdvertisement();
+    } catch (error) {
+        console.error('[Call Init] Could not clear stale peer advertisement:', error);
+    }
+
     const sessionId = generatePeerId();
     const session = await registerAdminSession(sessionId);
-    if (!session) throw new Error('Could not register the admin call session');
-    adminState.peerReady = true;
-    console.log('[AdminSession] Ready:', { adminId: adminState.adminId, sessionId });
+
+    if (session) {
+        adminState.peerReady = true;
+        console.log('[AdminSession] Ready:', { adminId: adminState.adminId, sessionId });
+    } else {
+        const fallbackAdminId = sessionStorage.getItem('adminUserID');
+        if (fallbackAdminId) {
+            adminState.adminId = fallbackAdminId;
+            adminState.peerId = sessionId;
+            adminState.peerReady = true;
+            persistPeerId(sessionId);
+            console.warn('[AdminSession] Using database-ready fallback; Peer advertisement retry is required');
+        }
+    }
+
     await subscribeToCallDispatches();
     startIncomingCallPolling();
     if (typeof window.drainPendingRealtimeIncomingAlerts === 'function') {
         window.drainPendingRealtimeIncomingAlerts();
     }
     await restoreGenuinelyActiveIncomingCall();
-    console.log('[Call Init] Ready; historical emergency alerts were not replayed as incoming calls');
+    ensureIncomingCallUI();
     console.log('[Call Init] Initialized for admin:', adminState.adminId, 'session:', adminState.peerId);
 }
 

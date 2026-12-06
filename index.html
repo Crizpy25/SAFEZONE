@@ -10,10 +10,10 @@
     <script src="https://unpkg.com/@metered-ca/realtime/dist/index.umd.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="auth.js"></script>
-    <script src="map.js?v=20261130-boundary-extended"></script>
-    <script src="geocoding.js?v=20261130-responder-location"></script>
-    <script src="app.js?v=20261130-responder-location"></script>
-    <script src="metered-call.js?v=20260810-7" data-metered-call-loader="true"></script>
+    <script src="map.js?v=20261205-markerstatusfix"></script>
+    <script src="geocoding.js?v=20261203-responder-location"></script>
+    <script src="app.js?v=20261205-markerstatusfix"></script>
+    <script src="metered-call.js?v=20261203-callfix" data-metered-call-loader="true"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Inter:wght:wght@400;500;600;700&display=swap');
 
@@ -295,8 +295,18 @@
             #view-map-monitoring > div:last-child,
             #view-map-monitoring > .flex { min-height: 620px; }
         }
+
+        .safezone-notification-marker-highlight {
+            filter: drop-shadow(0 0 10px #ef4444) brightness(1.35);
+            animation: safezone-marker-pulse 0.55s ease-in-out 6;
+        }
+
+        @keyframes safezone-marker-pulse {
+            0%, 100% { transform: scale(1); }
+            50% { transform: scale(1.18); }
+        }
     </style>
-    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="styles.css?v=20261202-mapfix">
 </head>
 <body class="flex min-h-screen">
 
@@ -408,6 +418,13 @@
             <div class="map-monitoring-shell relative w-full rounded-lg overflow-hidden">
                 <div class="relative h-full w-full overflow-hidden">
                     <div id="map" class="w-full h-full"></div>
+                    <div id="mapStatusOverlay" data-status="loading" class="absolute inset-0 z-[999] flex items-center justify-center bg-slate-100/95 text-slate-700" role="status" aria-live="polite">
+                        <div class="rounded-xl border border-slate-200 bg-white px-5 py-4 text-center shadow-lg">
+                            <div class="mx-auto mb-2 h-5 w-5 animate-spin rounded-full border-2 border-slate-300 border-t-blue-600" aria-hidden="true"></div>
+                            <p data-map-status-text class="text-sm font-semibold">Loading map...</p>
+                            <button type="button" data-map-status-retry class="hidden mt-3 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50" onclick="initializeMap(); try { refreshMapSize(); } catch (_) {}">Retry map</button>
+                        </div>
+                    </div>
                     <div id="newReportToastStack" class="absolute top-3 left-3 flex flex-col gap-3 z-[1000]">
                         <div id="newReportToast0" class="new-report-toast-slot hidden w-96 max-w-[90vw] bg-blue-600 text-white rounded-xl shadow-2xl p-4">
                             <div class="toast-text text-sm font-semibold leading-6"></div>
@@ -866,6 +883,6 @@
 
         /* legacy station routing support */
     </script>
-    <script src="webrtc.js?v=20261129-1"></script>
+    <script src="webrtc.js?v=20261202-callfix"></script>
 </body>
 </html>

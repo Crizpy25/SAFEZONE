@@ -50,8 +50,15 @@ window.openLightbox = function(url) {
             if (view === 'calls') window.renderCallRecords?.().catch?.(error => console.error('[Call Records] Failed to render:', error));
             if (view === 'agencies') loadStationAdminTable();
             if (view === 'map-monitoring') {
-                window.initializeMap?.();
-                requestAnimationFrame(() => window.refreshMapSize?.());
+                window.requestAnimationFrame(() => {
+                    window.initializeMap?.();
+                    window.requestAnimationFrame(() => {
+                        window.refreshMapSize?.();
+                        window.initializeMap?.();
+                    });
+                });
+                window.setTimeout(() => window.refreshMapSize?.(), 100);
+                window.setTimeout(() => window.refreshMapSize?.(), 500);
             }
 
             document.body.classList.remove('mobile-sidebar-open');
@@ -733,8 +740,12 @@ window.openLightbox = function(url) {
                 ? `${rangeTotal.toLocaleString()} reports · selected period`
                 : `${total.toLocaleString()} ${selectedStatus} reports · selected period`;
 
-            const resolutionDates = records
-                .map(record => ({ created: getReportDate(record), resolved: parseReportTimestamp(record.resolved_at || record.updated_at) }))
+            const resolutionDates = rangeRecords
+                .filter(record => normalizeReportStatus(record.status) === 'RESOLVED' && record.resolved_at)
+                .map(record => ({
+                    created: getReportDate(record),
+                    resolved: parseReportTimestamp(record.resolved_at)
+                }))
                 .filter(item => item.created && item.resolved && !Number.isNaN(item.resolved.getTime()) && item.resolved >= item.created);
             const avgResponse = resolutionDates.length
                 ? Math.round(resolutionDates.reduce((sum, item) => sum + (item.resolved - item.created), 0) / resolutionDates.length / 60000)
@@ -761,7 +772,8 @@ window.openLightbox = function(url) {
                 </article>`).join('');
 
             document.getElementById('analyticsCategoryTotal').textContent = total.toLocaleString();
-            document.getElementById('analyticsCategoryChart').innerHTML = types.length ? types.map(type => `
+            const categoryChart = document.getElementById('analyticsCategoryChart');
+            if (categoryChart) categoryChart.innerHTML = types.length ? types.map(type => `
                 <button type="button" data-category="${escapeHtml(type.name)}" onclick="openAnalyticsDrillDownFromEvent(event)"
                     class="mb-4 block w-full text-left" aria-label="View ${escapeHtml(type.name)} reports">
                     <span class="mb-1.5 flex items-center justify-between text-xs">
@@ -818,7 +830,7 @@ window.openLightbox = function(url) {
             const locationCounts = records.reduce((result, record) => {
                 const lat = Number(record.latitude ?? record.lat);
                 const lng = Number(record.longitude ?? record.long ?? record.lng);
-                const label = record.location || report.address;
+                const label = record.location_name || record.address || record.location;
                 const key = label ? String(label).trim() : (Number.isFinite(lat) && Number.isFinite(lng) ? `${lat.toFixed(3)}, ${lng.toFixed(3)}` : 'Unknown location');
                 if (key) result[key] = (result[key] || 0) + 1;
                 return result;
@@ -1032,15 +1044,19 @@ window.openLightbox = function(url) {
 
         function normalizeReportStatus(status) {
             const value = String(status || '').toLowerCase().trim();
-            if (value.includes('respond') || value.includes('assign')) return 'RESPONDING';
-            if (value.includes('resolve')) return 'RESOLVED';
+            if (value === 'en_route' || value === 'en route' || value === 'en-route') return 'EN ROUTE';
+            if (value.includes('respond')) return 'RESPONDING';
+            if (value.includes('resolve') || value === 'completed') return 'RESOLVED';
             if (value.includes('cancel')) return 'CANCELLED';
+            if (value.includes('assign')) return 'EN ROUTE';
+            if (value === 'active' || value === 'pending' || value === 'ringing' || value === 'new') return 'ACTIVE';
             return 'ACTIVE';
         }
 
         function getReportStatusBadge(status) {
             const styles = {
                 ACTIVE: 'bg-sky-100 text-sky-700',
+                'EN ROUTE': 'bg-amber-100 text-amber-700',
                 RESPONDING: 'bg-amber-100 text-amber-700',
                 RESOLVED: 'bg-emerald-100 text-emerald-700',
                 CANCELLED: 'bg-slate-100 text-slate-700'
@@ -1050,7 +1066,7 @@ window.openLightbox = function(url) {
         }
 
         function getReportDate(report) {
-            const date = parseSupabaseTimestamp(report.created_at || report.updated_at || report.timestamp);
+            const date = parseSupabaseTimestamp(report.created_at || report.timestamp);
             return Number.isNaN(date.getTime()) ? null : date;
         }
 
@@ -1418,7 +1434,11 @@ window.openLightbox = function(url) {
                 address: _selectedLocationAddress || null,
                 device_id: 'ADMIN',
                 created_at: new Date().toISOString(),
-                status: 'active'
+                // The Create Report form is the administrator's confirmation
+                // step, so persist the database value for the assigned stage.
+                // Existing `active` incidents remain supported by the map
+                // workflow and are not migrated here.
+                status: 'assigned'
             };
             try {
                 let result = await window.supabaseClient
@@ -1437,7 +1457,11 @@ window.openLightbox = function(url) {
                 }
 
                 const { data, error } = result;
-                if (error) throw error;
+                               if (error) throw error;
+                if (!data) throw new Error('The report could not be submitted.');
+                if (String(data.status || '').toLowerCase().trim() !== 'assigned') {
+                    throw new Error(`The database saved incident status "${data.status || '-'}" instead of "assigned".`);
+                }
 
                 closeCreateReportModal();
                 await loadReportRecords();
@@ -1451,10 +1475,16 @@ window.openLightbox = function(url) {
                 showToast('Report submitted successfully.', 'success');
                 if (typeof window.refreshMapSize === 'function') window.refreshMapSize();
             } catch (error) {
-                if (errorElement) { errorElement.textContent = error.message || 'Failed to submit report.'; errorElement.classList.remove('hidden'); }
+                if (errorElement) {
+                    errorElement.textContent = error.message || 'Failed to submit report.';
+                    errorElement.classList.remove('hidden');
+                }
             } finally {
-                if (submitButton) { submitButton.disabled = false; submitButton.textContent = 'Confirm Report'; }
-                                  }
+                if (submitButton) {
+                    submitButton.disabled = false;
+                    submitButton.textContent = 'Confirm Report';
+                }
+            }
         }
 
         window.handleCreateReportSubmit = handleCreateReportSubmit;
@@ -1501,11 +1531,28 @@ window.openLightbox = function(url) {
             const title = document.getElementById('detailsTitle');
             if (!modal || !content || !report) return;
 
+            // Always render the latest database state when a details modal is opened.
+            if (report.id && window.supabaseClient) {
+                try {
+                    const { data: latestReport, error } = await window.supabaseClient
+                        .from('incidents')
+                        .select('*')
+                        .eq('id', report.id)
+                        .maybeSingle();
+                    if (!error && latestReport) report = latestReport;
+                } catch (error) {
+                    console.warn('[Report Details] Unable to refresh latest status:', error);
+                }
+            }
+
+            modal.dataset.reportId = String(report.id || '');
+
             const date = getReportDate(report);
             const category = analyticsCategory(report.category);
             const status = normalizeReportStatus(report.status);
             const statusStyles = {
                 ACTIVE: 'bg-sky-500 text-sky-700',
+                'EN ROUTE': 'bg-amber-500 text-amber-700',
                 RESPONDING: 'bg-amber-500 text-amber-700',
                 RESOLVED: 'bg-emerald-500 text-emerald-700',
                 CANCELLED: 'bg-slate-500 text-slate-700'
@@ -1515,6 +1562,10 @@ window.openLightbox = function(url) {
             const latitude = Number(report.latitude ?? report.lat);
             const longitude = Number(report.longitude ?? report.long ?? report.longtitude);
             const location = await resolveReportAddress(report);
+
+            const workflowAction = typeof window.getReportWorkflowAction === 'function'
+                ? window.getReportWorkflowAction(report)
+                : null;
 
             if (title) title.textContent = `${category} report - ${date ? formatDate(date) + ' ' + formatTime(date) : '-'}`;
             content.innerHTML = `
@@ -1536,7 +1587,12 @@ window.openLightbox = function(url) {
                                 ${longitude ? `<span class="inline-flex items-center rounded-full bg-slate-100 px-2 py-1 text-xs font-semibold ring-1 ring-inset text-slate-700"><svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 flex-shrink-0 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M3 14h18M3 18h18M3 6h18" /></svg> ${escapeHtml(longitude.toFixed(6))}</span>` : ''}
                             </div>
                         </dd></div>
-                </dl>`;
+                </dl>
+                ${workflowAction ? `
+                    <div class="mt-5 flex justify-end border-t border-slate-200 pt-4">
+                        <button type="button" data-report-workflow-id="${escapeHtml(report.id)}" onclick="window.advanceReportWorkflow('${escapeHtml(report.id)}')" class="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-60">${escapeHtml(workflowAction.label)}</button>
+                    </div>
+                ` : ''}`;
 
             modal.classList.remove('hidden');
             modal.classList.add('flex');
@@ -1558,6 +1614,8 @@ window.openLightbox = function(url) {
                 `;
             }
         }
+
+        window.openReportDetailsModal = openReportDetailsModal;
 
         function closeModal() {
             const modal = document.getElementById('modal');
@@ -1841,5 +1899,3 @@ window.openLightbox = function(url) {
 
             return true;
         }
-
-        window.setSelectedReportLocation = setSelectedReportLocation;

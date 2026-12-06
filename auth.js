@@ -110,15 +110,19 @@ window.parseReportTimestamp = parseReportTimestamp;
 async function handleRegister(event) {
     event.preventDefault();
 
-    const fullname = (document.getElementById('fullname') || {}).value || '';
-    const email = (document.getElementById('email') || {}).value || '';
-    const username = (document.getElementById('username') || {}).value || '';
+    const fullname = ((document.getElementById('fullname') || {}).value || '').trim();
+    const email = ((document.getElementById('email') || {}).value || '').trim().toLowerCase();
+    const username = ((document.getElementById('username') || {}).value || '').trim();
     const password = (document.getElementById('password') || {}).value || '';
     const confirmPassword = (document.getElementById('confirm-password') || {}).value || '';
 
     const errorDiv = document.getElementById('errorMessage');
     if (errorDiv) errorDiv.classList.add('hidden');
 
+    if (!fullname || !email || !username) {
+        showError('Please complete all registration fields');
+        return;
+    }
     if (password !== confirmPassword) {
         showError('Passwords do not match');
         return;
@@ -128,51 +132,69 @@ async function handleRegister(event) {
         return;
     }
 
+    const submitBtn = document.getElementById('submitBtn');
     try {
-        const submitBtn = document.getElementById('submitBtn');
         if (submitBtn) {
             submitBtn.disabled = true;
             submitBtn.textContent = 'Creating account...';
         }
 
-        const { data: existingEmail } = await db.from('admins').select('id').eq('email', email).single();
+        const { data: existingEmail, error: emailLookupError } = await db
+            .from('admins')
+            .select('id')
+            .eq('email', email)
+            .maybeSingle();
+        if (emailLookupError) throw emailLookupError;
         if (existingEmail) {
             showError('Email already exists');
-            if (submitBtn) {
-                submitBtn.disabled = false;
-                submitBtn.textContent = 'Create Account';
-            }
             return;
         }
 
-        const { data: existingUser } = await db.from('admins').select('id').eq('username', username).single();
+        const { data: existingUser, error: usernameLookupError } = await db
+            .from('admins')
+            .select('id')
+            .eq('username', username)
+            .maybeSingle();
+        if (usernameLookupError) throw usernameLookupError;
         if (existingUser) {
             showError('Username already exists');
-            if (submitBtn) {
-                submitBtn.disabled = false;
-                submitBtn.textContent = 'Create Account';
-            }
             return;
         }
 
-        const { data, error } = await db.from('admins').insert([
-            {
-                fullname,
-                email,
-                username,
-                password,
-                is_online: false,
-                is_logged_in: false,
-                created_at: new Date().toISOString()
+        const { data: authData, error: authError } = await db.auth.signUp({
+            email,
+            password,
+            options: {
+                data: { fullname, username }
             }
-        ]).select();
+        });
+
+        if (authError) throw authError;
+
+        const authUserId = authData?.user?.id || null;
+        const storedPassword = typeof bcrypt !== 'undefined'
+            ? bcrypt.hashSync(password, 6)
+            : password;
+        const { data: inserted, error } = await db.from('admins').insert([{
+            fullname,
+            email,
+            username,
+            password: storedPassword,
+            auth_user_id: authUserId,
+            is_online: false,
+            is_logged_in: false,
+            call_status: 'offline',
+            peer_id: null,
+            last_seen: new Date().toISOString(),
+            created_at: new Date().toISOString()
+        }]).select('id').maybeSingle();
 
         if (error) {
             showError(error.message || 'Error creating account');
-            if (submitBtn) {
-                submitBtn.disabled = false;
-                submitBtn.textContent = 'Create Account';
-            }
+            return;
+        }
+        if (!inserted) {
+            showError('Account was not added to the admins table');
             return;
         }
 
@@ -184,7 +206,7 @@ async function handleRegister(event) {
         }, 2000);
     } catch (err) {
         showError(err.message || 'An error occurred during registration');
-        const submitBtn = document.getElementById('submitBtn');
+    } finally {
         if (submitBtn) {
             submitBtn.disabled = false;
             submitBtn.textContent = 'Create Account';
@@ -202,34 +224,63 @@ function showError(message) {
 async function handleLogin(event) {
     event.preventDefault();
 
-    const username = (document.getElementById('username') || {}).value || '';
+    const username = ((document.getElementById('username') || {}).value || '').trim();
     const password = (document.getElementById('password') || {}).value || '';
     const errorMessage = document.getElementById('errorMessage');
 
-    try {
-        const { data, error } = await db
-            .from('admins')
-            .select('id, username, fullname, email, is_online, is_logged_in, last_seen, last_login')
-            .eq('username', username)
-            .eq('password', password)
-            .single();
+    const showLoginError = (message = 'Invalid username or password') => {
+        if (errorMessage) {
+            errorMessage.textContent = message;
+            errorMessage.classList.remove('hidden');
+        }
+        const passwordInput = document.getElementById('password');
+        if (passwordInput) passwordInput.value = '';
+    };
 
-        if (error || !data) {
-            if (errorMessage) errorMessage.classList.remove('hidden');
-            const passwordInput = document.getElementById('password');
-            if (passwordInput) passwordInput.value = '';
+    if (!username || !password) {
+        showLoginError('Enter your username and password');
+        return;
+    }
+
+    try {
+        const { data: admin, error: lookupError } = await db
+            .from('admins')
+            .select('id, username, fullname, email, password, auth_user_id, is_online, is_logged_in, last_seen, last_login')
+            .eq('username', username)
+            .maybeSingle();
+
+        if (lookupError) throw lookupError;
+        if (!admin) {
+            showLoginError();
             return;
         }
 
-        const lastLoginStamp = data.last_seen || data.last_login;
-        if (data.is_online === true || data.is_logged_in === true) {
+        let passwordMatches = false;
+        if (typeof admin.password === 'string' && admin.password.startsWith('$2')) {
+            passwordMatches = typeof bcrypt !== 'undefined'
+                ? bcrypt.compareSync(password, admin.password)
+                : false;
+        } else {
+            passwordMatches = password === admin.password;
+        }
+
+        if (!passwordMatches && admin.email) {
+            const { data: authData, error: authError } = await db.auth.signInWithPassword({
+                email: admin.email,
+                password
+            });
+            passwordMatches = !authError && Boolean(authData?.user);
+        }
+
+        if (!passwordMatches) {
+            showLoginError();
+            return;
+        }
+
+        const lastLoginStamp = admin.last_seen || admin.last_login;
+        if (admin.is_online === true || admin.is_logged_in === true) {
             if (!isLoginSessionStale(lastLoginStamp)) {
-                if (errorMessage) {
-                    errorMessage.textContent = 'This admin account is already logged in';
-                    errorMessage.classList.remove('hidden');
-                }
-                const passwordInput = document.getElementById('password');
-                if (passwordInput) passwordInput.value = '';
+                showLoginError('This admin account is already logged in');
                 return;
             }
 
@@ -242,7 +293,7 @@ async function handleLogin(event) {
                     peer_id: null,
                     last_seen: new Date().toISOString()
                 })
-                .eq('id', data.id);
+                .eq('id', admin.id);
 
             if (staleSessionError) throw staleSessionError;
         }
@@ -252,10 +303,11 @@ async function handleLogin(event) {
             .update({
                 is_online: true,
                 is_logged_in: true,
+                call_status: 'available',
                 last_login: new Date().toISOString(),
                 last_seen: new Date().toISOString()
             })
-            .eq('id', data.id)
+            .eq('id', admin.id)
             .eq('is_online', false)
             .eq('is_logged_in', false)
             .select('id')
@@ -263,26 +315,20 @@ async function handleLogin(event) {
 
         if (claimError) throw claimError;
         if (!claimedAdmin) {
-            if (errorMessage) {
-                errorMessage.textContent = 'This admin account is already logged in.';
-                errorMessage.classList.remove('hidden');
-            }
-            const passwordInput = document.getElementById('password');
-            if (passwordInput) passwordInput.value = '';
+            showLoginError('This admin account is already logged in.');
             return;
         }
 
         sessionStorage.setItem('adminLoggedIn', 'true');
-        sessionStorage.setItem('adminUser', data.username);
-        sessionStorage.setItem('adminUserID', data.id);
-        sessionStorage.setItem('adminFullName', data.fullname);
+        sessionStorage.setItem('adminUser', admin.username);
+        sessionStorage.setItem('adminUserID', String(admin.id));
+        sessionStorage.setItem('adminFullName', admin.fullname || admin.username);
         sessionStorage.setItem('loginTime', new Date().toISOString());
 
         window.location.href = 'index.html';
     } catch (err) {
-        if (errorMessage) errorMessage.classList.remove('hidden');
-        const passwordInput = document.getElementById('password');
-        if (passwordInput) passwordInput.value = '';
+        console.error('Login failed:', err);
+        showLoginError(err.message || 'Unable to log in right now');
     }
 }
 

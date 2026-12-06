@@ -1,3 +1,60 @@
+let mapInitializationTimer = null;
+let mapResizeObserver = null;
+let mapResizeListenerAttached = false;
+let mapRetryAttempt = 0;
+let leafletLoadAttempt = null;
+let mapTileLayer = null;
+let mapTileRetryTimer = null;
+let mapFirstTileLoaded = false;
+
+function setMapStatus(status, message) {
+    const overlay = document.getElementById('mapStatusOverlay');
+    if (!overlay) return;
+
+    overlay.dataset.status = status;
+    overlay.classList.toggle('hidden', status === 'ready');
+
+    const text = overlay.querySelector('[data-map-status-text]');
+    if (text && message) text.textContent = message;
+
+    const retry = overlay.querySelector('[data-map-status-retry]');
+    if (retry) retry.classList.toggle('hidden', status !== 'error');
+}
+
+function ensureLeafletLibrary() {
+    if (window.L) return true;
+    if (leafletLoadAttempt) return false;
+
+    leafletLoadAttempt = document.createElement('script');
+    leafletLoadAttempt.src = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js';
+    leafletLoadAttempt.async = true;
+    leafletLoadAttempt.onload = () => {
+        leafletLoadAttempt = null;
+        scheduleMapInitialization(true);
+    };
+    leafletLoadAttempt.onerror = () => {
+        leafletLoadAttempt = null;
+        setMapStatus('error', 'The map library could not be loaded. Retrying automatically...');
+        scheduleMapInitialization(true);
+    };
+    document.head.appendChild(leafletLoadAttempt);
+    setMapStatus('loading', 'Loading map...');
+    return false;
+}
+
+function getVisibleMapContainer() {
+    const mapEl = document.getElementById('map');
+    if (!mapEl) return null;
+
+    const view = document.getElementById('view-map-monitoring');
+    if (view?.classList.contains('hidden')) return null;
+
+    const rect = mapEl.getBoundingClientRect();
+    if (rect.width < 100 || rect.height < 100) return null;
+
+    return mapEl;
+}
+
 const ILOILO_CITY_POLYGON = [
     // Extended lower boundary, kept in the exact order supplied.
     [10.67979804442259, 122.48128285897558],
@@ -24,6 +81,7 @@ const pendingRealtimeIncomingAlerts = new Map();
 let selectedNotificationId = null;
 let notificationFilter = 'All';
 let notificationPanelOpen = false;
+const reportWorkflowUpdatesInProgress = new Set();
 const incomingReportQueue = [];
 let activeIncomingReportId = null;
 if (!window.allIncidents) window.allIncidents = [];
@@ -36,43 +94,56 @@ function getCurrentAdminInfo() {
 
 async function claimReport(reportId) {
     const adminId = sessionStorage.getItem('adminUserID');
-    if (!adminId || !window.supabaseClient) return false;
+    if (!adminId) throw new Error('The administrator session is unavailable. Please sign in again.');
+    if (!window.supabaseClient) throw new Error('The incident update service is unavailable.');
     try {
         const { data: adminData, error: adminError } = await window.supabaseClient
             .from('admins')
             .select('fullname')
             .eq('id', adminId)
-            .single();
+            .maybeSingle();
+
+        if (adminError) throw adminError;
 
         const adminName = adminData?.fullname || null;
+        const updateData = { status: 'assigned' };
+        if (adminName) updateData.handled_by = adminName;
 
-            const { data, error } = await window.supabaseClient
-                .from('incidents')
-                .update({
-                    handled_by: adminName,
-                    status: 'assigned'
-                })
-                .eq('id', reportId)
-                .eq('status', 'active')
-                .select();
+        const { data, error } = await window.supabaseClient
+            .from('incidents')
+            .update(updateData)
+            .eq('id', reportId)
+            .eq('status', 'active')
+            .select('*')
+            .maybeSingle();
 
-        return !error && data && data.length > 0;
+        if (error) throw error;
+        if (!data) return false;
+        if (String(data.status || '').toLowerCase().trim() !== 'assigned') {
+            throw new Error(`The database saved incident status "${data.status || '-'}" instead of "assigned".`);
+        }
+        return data;
     } catch (e) {
         console.error('Failed to claim report:', e);
-        return false;
+        throw e;
     }
 }
 
 async function acceptReport(reportId) {
-    const claimed = await claimReport(reportId);
-    if (!claimed) {
-        alert('This incident is already being handled by another administrator.');
+    try {
+        const claimed = await claimReport(reportId);
+        if (!claimed) {
+            alert('This incident is already being handled by another administrator.');
+            return false;
+        }
+        await loadReports();
+        renderNotificationPanel();
+        updateActiveCounters();
+        return true;
+    } catch (error) {
+        alert(error?.message || 'Failed to confirm the incident. Please try again.');
         return false;
     }
-    await loadReports();
-    renderNotificationPanel();
-    updateActiveCounters();
-    return true;
 }
 
 function isPointInPolygon(lat, lng) {
@@ -106,39 +177,80 @@ function isPointInPolygon(lat, lng) {
 
 function initializeMap() {
     if (map) {
-        return;
+        refreshMapSize();
+        setMapStatus('ready');
+        return true;
     }
 
-    const mapEl = document.getElementById('map');
-    if (!mapEl) {
-        console.error('Map container #map not found');
-        return;
+    if (!ensureLeafletLibrary()) {
+        return false;
     }
-    if (!window.L) {
-        console.error('Leaflet is not loaded');
-        return;
+
+    const mapEl = getVisibleMapContainer();
+    if (!mapEl) {
+        setMapStatus('loading', 'Preparing map display...');
+        scheduleMapInitialization();
+        return false;
+    }
+
+    if (mapEl._leaflet_id) {
+        if (!map) {
+            try {
+                delete mapEl._leaflet_id;
+                mapEl.classList.remove('leaflet-container');
+                mapEl.querySelectorAll(':scope > .leaflet-pane, :scope > .leaflet-control-container, :scope > .leaflet-map-pane, :scope > .leaflet-tile-pane').forEach(element => element.remove());
+            } catch (_) {}
+        } else {
+            refreshMapSize();
+            setMapStatus('ready');
+            return true;
+        }
     }
 
     try {
-        map = L.map('map', {
+        map = L.map(mapEl, {
             minZoom: 13,
             maxZoom: 18,
             maxBounds: L.latLngBounds(ILOILO_CITY_POLYGON),
             maxBoundsViscosity: 0.8
         }).setView([10.7202, 122.5525], 13);
         window._mapInitialized = true;
+        mapRetryAttempt = 0;
     } catch (e) {
         console.error('Failed to create Leaflet map:', e);
-        return;
+        map = null;
+        setMapStatus('error', 'The map could not be initialized. Retrying automatically...');
+        scheduleMapInitialization();
+        return false;
     }
 
     try {
-        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        mapTileLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
             attribution: '© OpenStreetMap contributors',
-            maxZoom: 18
+            maxZoom: 18,
+            crossOrigin: true
         }).addTo(map);
+
+        mapTileLayer.once('tileload', () => {
+            mapFirstTileLoaded = true;
+            setMapStatus('ready');
+            refreshMapSize();
+        });
+
+        mapTileLayer.on('tileerror', () => {
+            if (mapTileRetryTimer || mapFirstTileLoaded) return;
+            setMapStatus('loading', 'Map tiles are loading slowly. Retrying...');
+            mapTileRetryTimer = window.setTimeout(() => {
+                mapTileRetryTimer = null;
+                if (mapTileLayer && map) {
+                    mapTileLayer.redraw();
+                    refreshMapSize();
+                }
+            }, 3000);
+        });
     } catch (e) {
         console.error('Failed to add tile layer:', e);
+        setMapStatus('error', 'Map tiles are unavailable. Retrying automatically...');
     }
 
     // Station layers start hidden; the existing Police/Fire/Hospital controls
@@ -178,6 +290,7 @@ function initializeMap() {
     window.redIcon = markerIcon('https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-red.png');
     window.blueIcon = markerIcon('https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-blue.png');
     window.greenIcon = markerIcon('https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png');
+    window.orangeIcon = markerIcon('images/marker-icon-orange.png');
 
     async function loadStations() {
         if (!window.supabaseClient) {
@@ -278,6 +391,19 @@ function initializeMap() {
     }, 500);
 
     setTimeout(refreshToggleState, 50);
+
+    setupMapResizeHandling();
+
+    requestAnimationFrame(() => refreshMapSize());
+
+    setTimeout(() => {
+        refreshMapSize();
+        map.setView([10.7202, 122.5525], 13, { animate: false });
+    }, 100);
+
+    setTimeout(() => refreshMapSize(), 500);
+
+    return true;
 }
 
 function getCallerAlertCoordinates(alert) {
@@ -729,7 +855,7 @@ function showCategoryReports(category) {
             <div class="bg-white/60 rounded-lg p-3 flex items-center justify-between mb-1 last:mb-0">
                 <div>
                     <p class="text-gray-800 font-bold text-xs uppercase">${escapeMapHtml(r.category)}</p>
-                    <p class="text-gray-600 text-[10px]">${r.lat.toFixed(5)}, ${r.lng.toFixed(5)}</p>
+                    <p class="text-gray-600 text-xs">${r.lat.toFixed(5)}, ${r.lng.toFixed(5)}</p>
                 </div>
                 <button onclick="panToIncident('${r.id}'); closeCategoryReports();" class="bg-blue-600 hover:bg-blue-500 text-white text-[10px] font-semibold px-2 py-1 rounded ml-2 shrink-0">View</button>
             </div>
@@ -772,7 +898,7 @@ function showAllReports() {
             <div class="bg-white/60 rounded-lg p-3 flex items-center justify-between mb-1 last:mb-0">
                 <div>
                     <p class="text-gray-800 font-bold text-xs uppercase">${escapeMapHtml(r.category)}</p>
-                    <p class="text-gray-600 text-[10px]">${r.lat.toFixed(5)}, ${r.lng.toFixed(5)}</p>
+                    <p class="text-gray-600 text-xs">${r.lat.toFixed(5)}, ${r.lng.toFixed(5)}</p>
                 </div>
                 <button onclick="panToIncident('${r.id}'); closeCategoryReports();" class="bg-blue-600 hover:bg-blue-500 text-white text-[10px] font-semibold px-2 py-1 rounded ml-2 shrink-0">View</button>
             </div>
@@ -836,11 +962,26 @@ function updateReportsList() {
 
 function normalizeNotificationStatus(status) {
     const value = String(status || '').toLowerCase().trim();
+    if (value === 'en_route' || value === 'en route' || value === 'en-route') return 'EN ROUTE';
     if (value.includes('respond')) return 'RESPONDING';
-    if (value.includes('resolve')) return 'RESOLVED';
+    if (value.includes('resolve') || value === 'completed') return 'RESOLVED';
     if (value.includes('cancel')) return 'CANCELLED';
-    if (value.includes('assign')) return 'ASSIGNED';
+    if (value.includes('assign')) return 'EN ROUTE';
     return 'ACTIVE';
+}
+
+function isTerminalIncidentStatus(status) {
+    const value = String(status || '').toLowerCase().trim();
+    return ['resolved', 'completed', 'cancelled', 'canceled'].includes(value);
+}
+
+// Marker colors use the raw database workflow status. Notification labels
+// intentionally keep their existing assigned-to-En Route presentation.
+function getIncidentMarkerStatus(status) {
+    const value = String(status || '').toLowerCase().trim();
+    if (isTerminalIncidentStatus(value)) return 'TERMINAL';
+    if (value === 'en_route' || value === 'en route' || value === 'en-route' || value === 'responding') return 'ORANGE';
+    return 'DEFAULT';
 }
 
 function getNotificationStatusPriority(status) {
@@ -910,18 +1051,8 @@ function openMapReportDetails(report) {
     const title = document.getElementById('detailsTitle');
     if (!modal || !content) return;
 
-    if (title) {
-        title.textContent = `${type} report - ${timestamp}`;
-    }
-
-    const metaFields = Object.entries(report)
-        .filter(([key]) => !['id','category','status','description','latitude','longitude','lat','lng','longtitude','image_url','created_at','updated_at','device_id','deviceId','reporter_device_id','reporter_device'].includes(key))
-        .map(([key, value]) => `
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">${escapeMapHtml(key.replace(/_/g, ' ').replace(/\b\w/g, letter => letter.toUpperCase()))}</dt>
-                <dd class="mt-1 break-words text-sm text-slate-800">${escapeMapHtml(formatDetailValue(value))}</dd>
-            </div>
-        `).join('');
+    const workflowAction = getReportWorkflowAction(report);
+    modal.dataset.reportId = String(report?.id || '');
 
     content.innerHTML = `
         <div class="grid gap-5 lg:grid-cols-[180px_1fr]">
@@ -973,6 +1104,11 @@ function openMapReportDetails(report) {
             ${metaFields || ''}
             ${getHandledBySectionHtml(report)}
         </dl>
+        ${workflowAction ? `
+            <div class="mt-5 flex justify-end border-t border-slate-200 pt-4">
+                <button type="button" data-report-workflow-id="${escapeMapHtml(report.id)}" onclick="window.advanceReportWorkflow('${escapeMapHtml(report.id)}')" class="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-60">${escapeMapHtml(workflowAction.label)}</button>
+            </div>
+        ` : ''}
     `;
 
     modal.classList.remove('hidden');
@@ -1098,7 +1234,7 @@ function getNotificationIcon(category) {
 
 function getNotificationBadgeClass(status) {
     if (status === 'RESOLVED') return 'bg-emerald-100 text-emerald-700';
-    if (status === 'RESPONDING') return 'bg-amber-100 text-amber-700';
+    if (status === 'RESPONDING' || status === 'EN ROUTE') return 'bg-amber-100 text-amber-700';
     if (status === 'CANCELLED') return 'bg-rose-100 text-rose-700';
     if (status === 'ASSIGNED') return 'bg-indigo-100 text-indigo-700';
     return 'bg-sky-100 text-sky-700';
@@ -1124,7 +1260,7 @@ function getNotificationLocation(report) {
     if (savedAddress && String(savedAddress).trim()) return String(savedAddress).trim();
 
     const lat = Number(report?.latitude ?? report?.lat);
-    const lng = Number(report?.longitude ?? report?.long ?? report?.longtitude);
+    const lng = Number(report?.longitude ?? report?.long ?? report?.lng);
     if (Number.isFinite(lat) && Number.isFinite(lng)) return `${lat.toFixed(6)}, ${lng.toFixed(6)}`;
 
     return '';
@@ -1246,6 +1382,9 @@ function focusReportOnMap(id, report) {
 
     if (!map) return false;
 
+    const reportLat = Number(report?.latitude ?? report?.lat);
+    const reportLng = Number(report?.longitude ?? report?.long ?? report?.longtitude);
+
     let marker = null;
     if (window.incidentLayer) {
         window.incidentLayer.eachLayer(layer => {
@@ -1255,60 +1394,48 @@ function focusReportOnMap(id, report) {
         });
     }
 
-    if (marker) {
-        const latLng = marker.getLatLng();
-        map.flyTo(latLng, 15, { animate: true });
-        try {
-            marker.fire('click');
-        } catch (error) {
-            console.warn('[Notification] Failed to trigger marker click for report:', id, error);
-            marker.openPopup();
+    const latLng = marker?.getLatLng?.()
+        || (Number.isFinite(reportLat) && Number.isFinite(reportLng) ? L.latLng(reportLat, reportLng) : null);
+
+    if (!latLng) return false;
+
+    window.incidentLayer?.eachLayer(layer => {
+        const element = layer.getElement?.();
+        if (element) element.classList.remove('safezone-notification-marker-highlight');
+        if (layer._safezoneHighlightTimeout) {
+            clearTimeout(layer._safezoneHighlightTimeout);
+            layer._safezoneHighlightTimeout = null;
         }
-        return true;
-    }
+    });
 
-    const lat = Number(report?.latitude ?? report?.lat);
-    const lng = Number(report?.longitude ?? report?.long ?? report?.longtitude);
-    if (Number.isFinite(lat) && Number.isFinite(lng)) {
-        map.flyTo([lat, lng], 15, { animate: true });
-        return true;
-    }
+    let highlightAfterPanCompleted = false;
+    const highlightMarker = () => {
+        if (highlightAfterPanCompleted) return;
+        highlightAfterPanCompleted = true;
 
-    return false;
-}
+        if (marker?.getElement) {
+            const element = marker.getElement();
+            if (element) {
+                element.classList.add('safezone-notification-marker-highlight');
+                marker._safezoneHighlightTimeout = setTimeout(() => {
+                    element.classList.remove('safezone-notification-marker-highlight');
+                    marker._safezoneHighlightTimeout = null;
+                }, 3000);
+            }
+        } else if (typeof marker === 'function') {
+            // No associated marker; coordinates were navigated successfully.
+        }
+    };
 
-function handleActiveNotificationClick(id) {
-    const report = window.allIncidents?.find(n => String(n.id) === String(id));
-    if (!report) {
-        console.warn('[Notification] Report not found for id:', id, 'allIncidents:', window.allIncidents);
-        return;
-    }
+    map.once('moveend', highlightMarker);
+    map.panTo(latLng, { animate: true, duration: 0.5 });
 
-    const status = normalizeNotificationStatus(report.status);
-    if (status === 'RESOLVED' || status === 'CANCELLED') {
-        openNotificationDetailsModal(report);
-        return;
-    }
+    // Some browsers may not emit moveend when the target is already centered.
+    setTimeout(() => {
+        if (!highlightAfterPanCompleted) highlightMarker();
+    }, 700);
 
-    selectedNotificationId = String(id);
-    renderNotificationPanel();
-    focusReportOnMap(id, report);
-}
-
-function selectNotification(id) {
-    handleNotificationClick(null, id);
-}
-
-function panToIncident(id) {
-    handleNotificationClick(null, id);
-}
-
-function openNotificationDetails(id) {
-    handleNotificationClick(null, id);
-}
-
-function openTerminalNotificationDetails(event, id) {
-    handleNotificationClick(event, id);
+    return true;
 }
 
 async function loadReports() {
@@ -1402,9 +1529,7 @@ function getIncidentPopupHtml(report, id) {
     const completeAddress = getReportCompleteAddress(report);
     const recommendedHtml = recommended ? `
         <div style="margin-top:10px; border-top:1px solid #e2e8f0; padding-top:8px;">
-            <div style="font-size:11px; font-weight:700; color:#0f172a; text-transform:uppercase; letter-spacing:.05em; margin-bottom:6px;">
-                Nearest Station
-            </div>
+            <div style="font-size:11px; font-weight:700; color:#0f172a; text-transform:uppercase; letter-spacing:.05em; margin-bottom:6px;">Nearest Station</div>
             <div style="font-size:13px; color:#334155; line-height:1.5;">
                 <div style="font-weight:700; color:#0f172a;">${escapeMapHtml(recommended.name)}</div>
                 <div style="font-size:12px; color:#64748b; margin-top:2px;">📏 ${escapeMapHtml(formatDistance(recommended.distanceKm))}</div>
@@ -1418,46 +1543,55 @@ function getIncidentPopupHtml(report, id) {
         </div>
     `;
 
+    const workflowAction = getReportWorkflowAction(report);
+    const workflowButton = workflowAction ? `
+        <button type="button" data-report-workflow-id="${escapeMapHtml(id)}" onclick="event.stopPropagation(); window.advanceReportWorkflow('${escapeMapHtml(id)}')"
+            style="flex:1;background:#28a745;color:white;border:none;padding:8px;border-radius:4px;cursor:pointer;font-weight:600;font-size:13px;">
+            ${escapeMapHtml(workflowAction.label.toUpperCase())}
+        </button>
+    ` : '';
+
     return `
         <div style="min-width:220px; max-width:260px;">
             <div style="font-size:14px; font-weight:700; color:#0f172a; text-transform:uppercase; letter-spacing:.04em; border-bottom:1px solid #e2e8f0; padding-bottom:6px; margin-bottom:6px;">
                 ${escapeMapHtml((report.category || 'emergency').toUpperCase())}
             </div>
-            <div style="font-size:13px; color:#334155; line-height:1.5;">
-                ${escapeMapHtml(report.description || 'No description provided')}
-            </div>
-            ${report.phone_number ? `
-                <div style="font-size:13px; color:#334155; line-height:1.5; margin-top:4px;">
-                    <strong>Phone:</strong> ${escapeMapHtml(report.phone_number)}
-                </div>
-            ` : ''}
-            ${report.image_url ? `
-                <img src="${report.image_url}"
-                     style="width:100%; max-height:120px; object-fit:cover; border-radius:6px; margin-top:8px; cursor:pointer;"
-                     onclick="window.openLightbox('${report.image_url.replace(/'/g, "\\'")}')"
-                     onerror="this.style.display='none'"/>
-            ` : ''}
+            <div style="font-size:13px; color:#334155; line-height:1.5;">${escapeMapHtml(report.description || 'No description provided')}</div>
+            ${report.phone_number ? `<div style="font-size:13px; color:#334155; line-height:1.5; margin-top:4px;"><strong>Phone:</strong> ${escapeMapHtml(report.phone_number)}</div>` : ''}
+            ${report.image_url ? `<img src="${report.image_url}" style="width:100%; max-height:120px; object-fit:cover; border-radius:6px; margin-top:8px; cursor:pointer;" onclick="window.openLightbox('${report.image_url.replace(/'/g, "\\'")}')" onerror="this.style.display='none'"/>` : ''}
             ${recommendedHtml}
             ${getHandledByHtml(report, id)}
             <div style="margin-top:10px; display:flex; gap:8px;">
-                <button onclick="markAsResolved('${id}')"
-                    style="flex:1;background:#28a745;color:white;border:none;padding:8px;border-radius:4px;cursor:pointer;font-weight:600;font-size:13px;">
-                    CONFIRM REPORT
-                </button>
-                <button onclick="markAsCancelled('${id}')"
-                    style="flex:1;background:#dc3545;color:white;border:none;padding:8px;border-radius:4px;cursor:pointer;font-weight:600;font-size:13px;">
-                    CANCEL
-                </button>
+                ${workflowButton}
+                <button onclick="markAsCancelled('${id}')" style="flex:1;background:#dc3545;color:white;border:none;padding:8px;border-radius:4px;cursor:pointer;font-weight:600;font-size:13px;">CANCEL</button>
             </div>
         </div>
     `;
+}
+
+async function refreshReportPopupAddress(report, marker) {
+    if (!report || !marker) return;
+    const lat = Number(report.latitude || report.lat);
+    const lng = Number(report.longitude || report.long || report.longtitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+
+    try {
+        const resolver = window.reverseGeocodeCoordinates;
+        if (typeof resolver === 'function') {
+            const address = await resolver(lat, lng);
+            if (address) marker.setPopupContent(getIncidentPopupHtml({ ...report, location_name: address }, report.id));
+        }
+    } catch (error) {
+        console.warn('[Map] Report address lookup failed:', error?.message || error);
+    }
 }
 
 function addIncidentMarker(report) {
     if (!map) return false;
 
     const id = String(report.id);
-    if (report.status === 'resolved' || report.status === 'cancelled') return false;
+    const markerStatus = getIncidentMarkerStatus(report.status);
+    if (markerStatus === 'TERMINAL') return false;
 
     if (window.incidentLayer) {
         const exists = window.incidentLayer.getLayers().some(l => String(l.incidentId) === id);
@@ -1469,10 +1603,21 @@ function addIncidentMarker(report) {
     if (!lat || !lng || !isPointInPolygon(lat, lng)) return false;
 
     const category = String(report.category || '').toLowerCase().trim();
-    const icon = category.includes('police') ? window.blueIcon : category === 'fire' ? window.redIcon : category.includes('medic') || category.includes('medical') || category.includes('hospital') ? window.greenIcon : window.redIcon;
+    const categoryIcon = category.includes('police')
+        ? window.blueIcon
+        : category === 'fire'
+            ? window.redIcon
+            : category.includes('medic') || category.includes('medical') || category.includes('hospital')
+                ? window.greenIcon
+                : window.redIcon;
+    const icon = markerStatus === 'ORANGE'
+        ? (window.orangeIcon || categoryIcon)
+        : categoryIcon;
 
     const marker = L.marker([lat, lng], { icon }).addTo(window.incidentLayer);
     marker.incidentId = String(id);
+      
+      
     marker.incidentCategory = report.category;
     marker._report = report;
     marker._nearest = getNearestAgencies(report.category, lat, lng);
@@ -1482,6 +1627,22 @@ function addIncidentMarker(report) {
 
     marker._popupPinned = false;
     let popupCloseTimer = null;
+
+    const schedulePopupClose = () => {
+        clearTimeout(popupCloseTimer);
+        popupCloseTimer = setTimeout(() => {
+            const popup = marker.getPopup?.();
+            const popupElement = popup?.getElement?.();
+            if (popupElement?.matches?.(':hover')) {
+                schedulePopupClose();
+                return;
+            }
+            if (!marker._popupPinned) {
+                marker.closePopup();
+                map.dragging.enable();
+            }
+        }, 600);
+    };
 
     marker.on('mouseover', function () {
         clearTimeout(popupCloseTimer);
@@ -1493,17 +1654,26 @@ function addIncidentMarker(report) {
 
     marker.on('mouseout', function () {
         if (!marker._popupPinned) {
-            popupCloseTimer = setTimeout(() => {
-                marker.closePopup();
-                map.dragging.enable();
-            }, 600);
+            schedulePopupClose();
         }
+    });
+
+    marker.on('popupopen', function () {
+        const popup = marker.getPopup?.();
+        const popupElement = popup?.getElement?.();
+        if (!popupElement || popupElement.dataset.safezoneInteractionBound === 'true') return;
+
+        popupElement.dataset.safezoneInteractionBound = 'true';
+        popupElement.addEventListener('mouseenter', () => clearTimeout(popupCloseTimer));
+        popupElement.addEventListener('mouseleave', () => {
+            if (!marker._popupPinned) schedulePopupClose();
+        });
     });
 
     marker.on('click', function (e) {
         L.DomEvent.stopPropagation(e);
         clearTimeout(popupCloseTimer);
-        marker._popupPinned = !marker._popupPinned;
+               marker._popupPinned = !marker._popupPinned;
         if (marker._popupPinned) {
             map.dragging.enable();
             marker.openPopup();
@@ -1537,324 +1707,457 @@ function addIncidentMarker(report) {
 }
 
 async function markAsResolved(incidentId) {
-    const id = String(incidentId);
-    const adminId = sessionStorage.getItem('adminUserID');
-    let adminName = null;
-    try {
-        if (adminId && window.supabaseClient) {
-            const { data } = await window.supabaseClient
-                .from('admins')
-                .select('fullname')
-                .eq('id', adminId)
-                .single();
-            adminName = data?.fullname || null;
-        }
-    } catch (e) {
-        console.error('Failed to fetch admin info for markAsResolved:', e);
-    }
-
-    const updateData = { status: 'resolved' };
-    if (adminName) {
-        updateData.handled_by = adminName;
-    }
-
-    try {
-        const { error } = await window.supabaseClient
-            .from('incidents')
-            .update(updateData)
-            .eq('id', id);
-
-        if (error) {
-            console.error("Database Error:", error.message);
-            alert('Failed to update report status. Please try again.');
-            return;
-        }
-    } catch (e) {
-        console.error('Exception updating report:', e);
-        alert('Failed to update report status. Please try again.');
-        return;
-    }
-
-    removeMarkerFromMap(id);
+    return advanceReportWorkflow(incidentId);
 }
 
 async function markAsCancelled(incidentId) {
     const id = String(incidentId);
+    if (!id || !window.supabaseClient) return false;
+
     const adminId = sessionStorage.getItem('adminUserID');
-    let adminName = null;
-    try {
-        if (adminId && window.supabaseClient) {
+    let adminName = sessionStorage.getItem('adminFullName') || sessionStorage.getItem('adminUser') || null;
+
+    if (!adminName && adminId) {
+        try {
             const { data } = await window.supabaseClient
                 .from('admins')
                 .select('fullname')
-                               .eq('id', adminId)
-                .single();
+                .eq('id', adminId)
+                .maybeSingle();
             adminName = data?.fullname || null;
+        } catch (error) {
+            console.error('Failed to fetch admin info for markAsCancelled:', error);
         }
-    } catch (e) {
-        console.error('Failed to fetch admin info for markAsCancelled:', e);
     }
 
-    const updateData = { status: 'cancelled' };
-    if (adminName) {
-        updateData.handled_by = adminName;
-    }
+    const updateData = {
+        status: 'cancelled',
+        handled_by: adminName || adminId || 'Responder'
+    };
 
     try {
-        const { error } = await window.supabaseClient
+        const { data, error } = await window.supabaseClient
             .from('incidents')
             .update(updateData)
-            .eq('id', id);
+            .eq('id', id)
+            .select('*');
 
-        if (error) {
-            console.error("Database Error:", error.message);
-            alert('Failed to update report status. Please try again.');
-            return;
-        }
-    } catch (e) {
-        console.error('Exception updating report:', e);
-        alert('Failed to update report status. Please try again.');
-        return;
-    }
+        if (error) throw error;
+        if (!data || data.length === 0) throw new Error('The report could not be cancelled.');
 
-    removeMarkerFromMap(id);
-}
-
-function removeMarkerFromMap(id) {
-    if (!window.incidentLayer) return;
-    window.incidentLayer.eachLayer(layer => {
-        if (String(layer.incidentId) === String(id)) {
-
-            layer._popupPinned = false;
-            try { layer.closePopup(); } catch (e) { /* ignore */ }
-            window.incidentLayer.removeLayer(layer);
-        }
-    });
-    renderNotificationPanel();
-    updateActiveCounters();
-    if (typeof window.refreshMapSize === 'function') {
-
-        window.refreshMapSize();
-    }
-}
-
-function bindNotificationPanelEvents() {
-    const filterEl = document.getElementById('notificationFilter');
-    if (!filterEl) return;
-    filterEl.addEventListener('change', (event) => {
-        notificationFilter = event.target.value || 'All';
-        renderNotificationPanel();
-    });
-}
-
-window.supabaseClient
-    .channel('map-updates')
-    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'incidents' }, (payload) => {
-        const lat = payload.new.latitude || payload.new.lat;
-        const lng = payload.new.longitude || payload.new.long;
-        if (!lat || !lng || !isPointInPolygon(lat, lng)) return;
-
-        if (!window.allIncidents) window.allIncidents = [];
-        const alreadyKnown = window.allIncidents.some(n => String(n.id) === String(payload.new.id));
-        if (alreadyKnown) return;
-        window.allIncidents.unshift(payload.new);
-
-        const markerAdded = addIncidentMarker(payload.new);
-        renderNotificationPanel();
-        updateActiveCounters();
-
-        if (!markerAdded) return;
-
-       
-
-       
-
-        try {
-            new Audio('https://www.soundjay.com/buttons/beep-01a.mp3').play().catch(() => {});
-        } catch (e) { /* ignore */ }
-
-        if (lat && lng) map.flyTo([lat, lng], 15);
-
-        try { showNewReportToast(payload.new); } catch (e) { /* ignore */ }
-    })
-    .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'incidents' }, (payload) => {
-        const lat = payload.new.latitude || payload.new.lat;
-        const lng = payload.new.longitude || payload.new.long;
-        if (!lat || !lng || !isPointInPolygon(lat, lng)) {
-            if (window.allIncidents) {
-                window.allIncidents = window.allIncidents.filter(n => String(n.id) !== String(payload.new.id));
-            }
-            removeMarkerFromMap(payload.new.id);
-            updateActiveCounters();
-            renderNotificationPanel();
-            return;
-        }
-
-        const id = String(payload.new.id);
-        if (window.allIncidents) {
-            window.allIncidents = window.allIncidents.map(n => String(n.id) === id ? payload.new : n);
-        }
-        
-        const status = (payload.new.status || '').toLowerCase().trim();
-        if (status === 'resolved' || status === 'cancelled') {
-            removeMarkerFromMap(id);
-        } else if (status === 'active') {
-            removeMarkerFromMap(id);
-            addIncidentMarker(payload.new);
-        }
-        renderNotificationPanel();
-        updateActiveCounters();
-    })
-    .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'incidents' }, (payload) => {
-        const id = String(payload.old.id);
-        if (window.allIncidents) {
-            window.allIncidents = window.allIncidents.filter(n => String(n.id) !== String(id));
-        }
         removeMarkerFromMap(id);
+        renderNotificationPanel();
         updateActiveCounters();
-    })
-    .subscribe((status) => console.log('Supabase subscription:', status));
 
-setInterval(() => {
-    loadReports();
-    updateActiveCounters();
-}, 5000);
+        const detailsModal = document.getElementById('detailsModal');
+        if (detailsModal && !detailsModal.classList.contains('hidden')) openMapReportDetails(data[0]);
+        const notificationModal = document.getElementById('notificationDetailsModal');
+        if (notificationModal && !notificationModal.classList.contains('hidden')) openNotificationDetailsModal(data[0]);
+
+        return true;
+    } catch (error) {
+        console.error('Failed to cancel report:', error);
+        alert(error?.message || 'Failed to cancel report. Please try again.');
+        return false;
+    }
+}
+
+function getReportWorkflowAction(report) {
+    const status = String(report?.status || '').toLowerCase().trim();
+    if (['resolved', 'completed', 'cancelled', 'canceled'].includes(status)) return null;
+    if (['en_route', 'en route', 'en-route'].includes(status)) return { label: 'Mark as Responding', nextStatus: 'responding' };
+    if (['responding', 'in_progress', 'in progress'].includes(status)) return { label: 'Resolve Report', nextStatus: 'resolved' };
+    if (status === 'assigned') return { label: 'Mark as Responding', nextStatus: 'responding' };
+    // The database uses the existing `assigned` value for the En Route stage.
+    return { label: 'Confirm Report', nextStatus: 'assigned' };
+}
+
+async function advanceReportWorkflow(incidentId) {
+    const id = String(incidentId || '');
+    if (!id || !window.supabaseClient || reportWorkflowUpdatesInProgress.has(id)) return false;
+
+    reportWorkflowUpdatesInProgress.add(id);
+    const workflowButtons = [...document.querySelectorAll('[data-report-workflow-id]')]
+        .filter(button => String(button.dataset.reportWorkflowId) === id);
+    workflowButtons.forEach(button => {
+        button.disabled = true;
+        button.setAttribute('aria-busy', 'true');
+    });
+
+    try {
+        const { data: report, error: readError } = await window.supabaseClient
+            .from('incidents').select('*').eq('id', id).maybeSingle();
+        if (readError) throw readError;
+        if (!report) throw new Error('The report could not be found.');
+
+        const action = getReportWorkflowAction(report);
+        if (!action) return true;
+
+        const popupWasOpen = Boolean(window.incidentLayer?.getLayers?.().some(marker =>
+            String(marker?.incidentId || '') === id && marker.isPopupOpen?.()
+        ));
+
+        let updatedReport;
+        if (action.nextStatus === 'assigned' && String(report.status || '').toLowerCase().trim() === 'active') {
+            updatedReport = await claimReport(id);
+            if (!updatedReport) throw new Error('The incident could not be confirmed. It may already be assigned to another administrator.');
+        } else {
+            const adminId = sessionStorage.getItem('adminUserID');
+            const adminName = sessionStorage.getItem('adminFullName') || sessionStorage.getItem('adminUser') || null;
+            const updateData = {
+                status: action.nextStatus,
+                ...(report.handled_by || adminName || adminId ? { handled_by: report.handled_by || adminName || adminId } : {})
+            };
+            const { data, error } = await window.supabaseClient
+                .from('incidents')
+                .update(updateData)
+                .eq('id', id)
+                .eq('status', report.status)
+                .select('*');
+            if (error) throw error;
+            if (!data || data.length === 0) throw new Error('The report status could not be updated. It may have already changed.');
+            updatedReport = data[0];
+        }
+
+        if (!updatedReport) throw new Error('The database did not return the updated incident.');
+        const savedWorkflowStatus = String(updatedReport.status || '').toLowerCase().trim();
+        if (savedWorkflowStatus !== action.nextStatus) {
+            throw new Error(`The database saved status "${updatedReport.status || '-'}" instead of the expected "${action.nextStatus}".`);
+        }
+        if (isTerminalIncidentStatus(updatedReport.status)) removeMarkerFromMap(id);
+        if (Array.isArray(window.allIncidents)) {
+            const existingIndex = window.allIncidents.findIndex(item => String(item.id) === id);
+            if (existingIndex >= 0) window.allIncidents[existingIndex] = updatedReport;
+            else window.allIncidents = [updatedReport, ...window.allIncidents];
+        }
+
+        await loadReports();
+        renderNotificationPanel();
+        updateActiveCounters();
+
+        if (popupWasOpen && !['resolved', 'completed', 'cancelled', 'canceled'].includes(String(updatedReport.status || '').toLowerCase().trim())) {
+            const updatedMarker = window.incidentLayer?.getLayers?.().find(marker => String(marker?.incidentId || '') === id);
+            if (updatedMarker) {
+                updatedMarker._popupPinned = true;
+                updatedMarker.openPopup();
+            }
+        }
+
+        if (typeof window.loadAnalytics === 'function') await window.loadAnalytics();
+        if (typeof window.loadReportRecords === 'function') await window.loadReportRecords();
+
+        const detailsModal = document.getElementById('detailsModal');
+        if (detailsModal && !detailsModal.classList.contains('hidden')) {
+            if (typeof window.openReportDetailsModal === 'function') {
+                await window.openReportDetailsModal(updatedReport);
+            } else {
+                openMapReportDetails(updatedReport);
+            }
+        }
+        return true;
+    } catch (error) {
+        console.error('Failed to advance report workflow:', error);
+        alert(error?.message || 'Failed to update the report. Please try again.');
+        return false;
+    } finally {
+        reportWorkflowUpdatesInProgress.delete(id);
+        workflowButtons.forEach(button => {
+            button.disabled = false;
+            button.removeAttribute('aria-busy');
+        });
+    }
+}
+
+window.advanceReportWorkflow = advanceReportWorkflow;
+window.getReportWorkflowAction = getReportWorkflowAction;
+// New code ends here
+
+function refreshMapSize() {
+    if (!map) return false;
+
+    const mapEl = getVisibleMapContainer();
+    if (!mapEl) return false;
+
+    try {
+        map.invalidateSize({ pan: false });
+        mapEl.style.width = '100%';
+        mapEl.style.height = '100%';
+        return true;
+    } catch (error) {
+        console.warn('[Map] Unable to refresh map size:', error);
+        return false;
+    }
+}
+
+function scheduleMapInitialization(forceLoad = false) {
+    if (mapInitializationTimer) return;
+
+    const retryDelay = Math.min(5000, 150 * Math.pow(1.35, Math.min(mapRetryAttempt, 8)));
+    mapInitializationTimer = window.setTimeout(() => {
+        mapInitializationTimer = null;
+        tryInitializeMap(forceLoad);
+        if (!map) {
+            mapRetryAttempt += 1;
+            scheduleMapInitialization(forceLoad);
+            if (mapRetryAttempt === 1 || mapRetryAttempt % 5 === 0) {
+                setMapStatus('error', 'Map is taking longer than usual to initialize. Retrying automatically...');
+            }
+        } else {
+            mapRetryAttempt = 0;
+        }
+    }, retryDelay);
+}
+
+function setupMapResizeHandling() {
+    if (!map) return;
+
+    if ('ResizeObserver' in window && !mapResizeObserver) {
+        mapResizeObserver = new ResizeObserver(() => {
+            window.requestAnimationFrame(() => refreshMapSize());
+        });
+        const mapEl = getVisibleMapContainer();
+        if (mapEl) mapResizeObserver.observe(mapEl);
+    } else if (mapResizeObserver) {
+        const mapEl = getVisibleMapContainer();
+        if (mapEl) {
+            try { mapResizeObserver.disconnect(); mapResizeObserver.observe(mapEl); } catch (_) {}
+        }
+    }
+
+    if (!mapResizeListenerAttached) {
+        mapResizeListenerAttached = true;
+        window.addEventListener('resize', refreshMapSize, { passive: true });
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) refreshMapSize();
+        });
+    }
+}
+
+function initMapLegend() {
+    const content = document.getElementById('mapLegendContent');
+    if (!content) return;
+
+    content.innerHTML = `
+        <div class="flex items-center gap-1"><img src="images/police.png" alt="" class="h-4 w-4 object-contain"><span class="text-[10px] font-semibold">Police</span></div>
+        <div class="flex items-center gap-1"><img src="images/fire.png" alt="" class="h-4 w-4 object-contain"><span class="text-[10px] font-semibold">Fire</span></div>
+        <div class="flex items-center gap-1"><img src="images/hospital.png" alt="" class="h-4 w-4 object-contain"><span class="text-[10px] font-semibold">Hospital</span></div>
+        <div class="flex items-center gap-1"><img src="images/marker-icon-blue.png" alt="" class="h-4 w-4 object-contain"><span class="text-[10px] font-semibold">Police Report</span></div>
+        <div class="flex items-center gap-1"><img src="images/marker-icon-red.png" alt="" class="h-4 w-4 object-contain"><span class="text-[10px] font-semibold">Fire Report</span></div>
+        <div class="flex items-center gap-1"><img src="images/marker-icon-green.png" alt="" class="h-4 w-4 object-contain"><span class="text-[10px] font-semibold">Medical Report</span></div>
+    `;
+}
+
+function tryInitializeMap(forceLoad = false) {
+    if (initializeMap()) {
+        initMapLegend();
+        setupMapResizeHandling();
+        requestAnimationFrame(() => refreshMapSize());
+    } else if (forceLoad) {
+        setTimeout(() => {
+            if (!window.L) {
+                console.error('Leaflet not loaded, retrying...');
+                setMapStatus('error', 'Map library not loaded. Retrying...');
+                scheduleMapInitialization(true);
+            }
+        }, 5000);
+    }
+}
 
 window.initializeMap = initializeMap;
-window.showCallerLocationPing = showCallerLocationPing;
-window.clearCallerLocationPing = clearCallerLocationPing;
-window.dismissCallerLocationPing = dismissCallerLocationPing;
-window.replayActiveCallerAlerts = renderActiveCallerMarkers;
-window.cacheCallerLocationAlert = cacheCallerLocationAlert;
-window.showClaimedCallerLocation = showClaimedCallerLocation;
-window.drainPendingRealtimeIncomingAlerts = drainPendingRealtimeIncomingAlerts;
+window.refreshMapSize = refreshMapSize;
 window.centerMap = centerMap;
-window.selectNotification = selectNotification;
-window.handleActiveNotificationClick = handleActiveNotificationClick;
-window.openNotificationDetails = openNotificationDetails;
-window.closeNotificationDetailsModal = closeNotificationDetailsModal;
-window.toggleNotificationPanel = toggleNotificationPanel;
-window.loadReports = loadReports;
+window.togglePolice = togglePolice;
+window.toggleFire = toggleFire;
+window.toggleHospital = toggleHospital;
+window.toggleAll = toggleAll;
 window.addIncidentMarker = addIncidentMarker;
+window.loadReports = loadReports;
+window.removeMarkerFromMap = removeMarkerFromMap;
 window.markAsResolved = markAsResolved;
 window.markAsCancelled = markAsCancelled;
-window.refreshMapSize = function refreshMapSize() {
-    if (map && typeof map.invalidateSize === 'function') {
-        map.invalidateSize();
-    }
+window.toggleNotificationPanel = toggleNotificationPanel;
+window.closeNotificationDetailsModal = closeNotificationDetailsModal;
+window.selectNotification = function (id, report) {
+    const resolved = report || window.allIncidents?.find(item => String(item.id) === String(id));
+    if (resolved) handleNotificationClick(null, resolved.id);
 };
+window.handleActiveNotificationClick = handleNotificationClick;
+window.openNotificationDetails = function (reportOrId) {
+    const report = typeof reportOrId === 'object'
+        ? reportOrId
+        : window.allIncidents?.find(item => String(item.id) === String(reportOrId));
+    if (report) openNotificationDetailsModal(report);
+};
+
+if (window.supabaseClient) {
+    window.supabaseClient
+        .channel('map-incidents-workflow')
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'incidents' }, payload => {
+            const id = String(payload.new?.id || payload.old?.id || '');
+            const report = payload.new;
+
+            if (payload.eventType === 'DELETE') {
+                removeMarkerFromMap(id);
+            } else if (!report) {
+                return;
+            } else {
+                const terminal = isTerminalIncidentStatus(report.status);
+
+                if (terminal) {
+                    removeMarkerFromMap(id);
+                } else {
+                    removeMarkerFromMap(id);
+                    addIncidentMarker(report);
+                }
+
+                if (window.allIncidents) {
+                    const exists = window.allIncidents.some(item => String(item.id) === id);
+                    window.allIncidents = terminal
+                        ? window.allIncidents.filter(item => String(item.id) !== id)
+                        : exists
+                            ? window.allIncidents.map(item => String(item.id) === id ? report : item)
+                            : [report, ...window.allIncidents];
+                }
+
+                renderNotificationPanel();
+                updateActiveCounters();
+                if (typeof window.loadAnalytics === 'function') window.loadAnalytics();
+            }
+        })
+        .subscribe(status => console.log('[Map Incidents Realtime]', status));
+}
 
 subscribeToCallerLocations();
 
-function initMapLegend() {
-    const panel = document.getElementById('mapLegendPanel');
-    const content = document.getElementById('mapLegendContent');
-    if (!panel || !content) return;
-
-    const items = [
-        { icon: 'images/police.png', label: 'Police Station' },
-        { icon: 'images/fire.png', label: 'Fire Station' },
-        { icon: 'images/hospital.png', label: 'Hospital' },
-        { icon: 'images/marker-icon-blue.png', label: 'Police Report' },
-        { icon: 'images/marker-icon-red.png', label: 'Fire Report' },
-        { icon: 'images/marker-icon-green.png', label: 'Medical Report' }
-    ];
-
-    const svgIcons = {
-        'resolved': '<svg viewBox="0 0 24 24" class="h-3.5 w-3.5 text-emerald-600" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>',
-        'cancelled': '<svg viewBox="0 0 24 24" class="h-3.5 w-3.5 text-red-500" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6L6 18M6 6l12 12"/></svg>',
-        'user-location': '<svg viewBox="0 0 24 24" class="h-3.5 w-3.5 text-blue-500" fill="currentColor"><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2" opacity="0.3"/></svg>',
-        'admin-dispatch': '<svg viewBox="0 0 24 24" class="h-3.5 w-3.5 text-purple-600" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/></svg>',
-        'online': '<svg viewBox="0 0 24 24" class="h-3.5 w-3.5 text-emerald-500" fill="currentColor"><circle cx="12" cy="12" r="6"/></svg>',
-        'offline': '<svg viewBox="0 0 24 24" class="h-3.5 w-3.5 text-slate-400" fill="currentColor"><circle cx="12" cy="12" r="6"/></svg>',
-        'boundary': '<svg viewBox="0 0 24 24" class="h-3.5 w-3.5 text-slate-600" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2" stroke-dasharray="3 2"/></svg>',
-        'radius': '<svg viewBox="0 0 24 24" class="h-3.5 w-3.5 text-slate-600" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor" opacity="0.3"/></svg>',
-        'cluster': '<svg viewBox="0 0 24 24" class="h-3.5 w-3.5 text-slate-700" fill="currentColor"><circle cx="8" cy="8" r="3"/><circle cx="16" cy="8" r="3"/><circle cx="12" cy="16" r="3"/></svg>'
-    };
-
-    content.innerHTML = items.map(item => {
-        const iconHtml = item.icon.startsWith('svg:')
-            ? (svgIcons[item.icon.slice(4)] || '')
-            : `<img src="${item.icon}" alt="" class="h-3.5 w-3.5 object-contain shrink-0" onerror="this.style.visibility='hidden'">`;
-        return `
-            <div class="flex items-center gap-1">
-                <div class="h-4 w-4 flex items-center justify-center shrink-0">${iconHtml}</div>
-                <span class="text-[10px] font-semibold text-slate-800 leading-tight truncate">${item.label}</span>
-            </div>
-        `;
-    }).join('');
-}
-
-function tryInitializeMap() {
-    const mapEl = document.getElementById('map');
-    if (!mapEl) {
-        console.error('Map container #map not found during init');
-        return;
+function startMapLifecycle() {
+    if (typeof window.switchView === 'function') {
+        window.switchView(window.location.hash.slice(1) || 'map-monitoring');
     }
-    if (!window.L) {
-        console.error('Leaflet is not loaded during init');
-        return;
-    }
-    bindNotificationPanelEvents();
-    initializeMap();
-    initMapLegend();
+    tryInitializeMap();
+    scheduleMapInitialization();
 }
 
 if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => setTimeout(tryInitializeMap, 0));
+    document.addEventListener('DOMContentLoaded', startMapLifecycle, { once: true });
 } else {
-    setTimeout(tryInitializeMap, 0);
+    startMapLifecycle();
 }
 
-function handleNotificationClick(event, id) {
-    event?.preventDefault?.();
-    event?.stopPropagation?.();
+setInterval(() => {
+    if (map) loadReports();
+}, 5000);
 
-    const report = window.allIncidents?.find(n => String(n.id) === String(id));
-    if (!report) return;
+function removeMarkerFromMap(incidentId) {
+    if (!window.incidentLayer) return false;
+    const id = String(incidentId || '');
+    let removed = false;
+    window.incidentLayer.eachLayer(layer => {
+        if (String(layer.incidentId || '') === id) {
+            window.incidentLayer.removeLayer(layer);
+            removed = true;
+        }
+    });
+    if (removed) {
+        renderNotificationPanel();
+        updateActiveCounters();
+    }
+    return removed;
+}
+
+function handleNotificationClick(event, reportId) {
+    if (event) event.stopPropagation();
+    const id = String(reportId || '');
+    const report = window.allIncidents?.find(item => String(item.id) === id);
+    if (!report) return false;
 
     const status = normalizeNotificationStatus(report.status);
-
     if (status === 'RESOLVED' || status === 'CANCELLED') {
         openNotificationDetailsModal(report);
-        return;
+        return true;
     }
 
-    selectedNotificationId = String(id);
+    selectedNotificationId = id;
     renderNotificationPanel();
-    focusReportOnMap(id, report);
-    openNotificationDetailsModal(report);
+
+    panToNotificationReport(report);
+    return true;
 }
 
-// New code starts here
+function getNotificationMapOffset(mapContainer) {
+    const mapRect = mapContainer?.getBoundingClientRect?.();
+    if (!mapRect || mapRect.width <= 0 || mapRect.height <= 0) return { x: 0, y: 0 };
 
-const reportAddressCache = new Map();
+    const notificationPanel = document.getElementById('notificationPanel');
+    if (!notificationPanel || notificationPanel.classList.contains('hidden')) return { x: 0, y: 0 };
 
-async function refreshReportPopupAddress(report, marker) {
+    const panelStyle = window.getComputedStyle?.(notificationPanel);
+    if (panelStyle && (panelStyle.display === 'none' || panelStyle.visibility === 'hidden')) return { x: 0, y: 0 };
+
+    const panelRect = notificationPanel.getBoundingClientRect?.();
+    if (!panelRect) return { x: 0, y: 0 };
+
+    const overlapWidth = Math.max(0, Math.min(mapRect.right, panelRect.right) - Math.max(mapRect.left, panelRect.left));
+    const overlapHeight = Math.max(0, Math.min(mapRect.bottom, panelRect.bottom) - Math.max(mapRect.top, panelRect.top));
+    if (overlapWidth <= 0 || overlapHeight < mapRect.height * 0.25) return { x: 0, y: 0 };
+
+    const mapCenterX = mapRect.left + mapRect.width / 2;
+    if (panelRect.left >= mapCenterX) {
+        return { x: -(mapRect.right - panelRect.left) / 2, y: 0 };
+    }
+    if (panelRect.right <= mapCenterX) {
+        return { x: (panelRect.right - mapRect.left) / 2, y: 0 };
+    }
+
+    return { x: 0, y: 0 };
+}
+
+function panToNotificationReport(report, retryCount = 0) {
+    const status = normalizeNotificationStatus(report?.status);
+    if (status === 'RESOLVED' || status === 'CANCELLED') return false;
+
     const lat = Number(report?.latitude ?? report?.lat);
     const lng = Number(report?.longitude ?? report?.long ?? report?.longtitude);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
 
-    const id = String(report?.id || `${lat},${lng}`);
-    if (reportAddressCache.has(id) || report?.address || report?.location) return;
+    if (typeof window.initializeMap === 'function') window.initializeMap();
 
-    try {
-        const params = new URLSearchParams({ format: 'jsonv2', lat: String(lat), lon: String(lng), addressdetails: '1' });
-        const response = await fetch(`https://nominatim.openstreetmap.org/reverse?${params}`, { headers: { 'Accept': 'application/json' } });
-        if (!response.ok) return;
-        const result = await response.json();
-        const address = String(result?.display_name || '').trim();
-        if (!address) return;
-
-        reportAddressCache.set(id, address);
-        report.location_name = address;
-        if (marker?.isPopupOpen?.()) {
-            marker.setPopupContent(getIncidentPopupHtml(report, String(report.id)));
+    if (!map || !window.L) {
+        if (retryCount < 40) {
+            window.setTimeout(() => panToNotificationReport(report, retryCount + 1), 150);
         }
-    } catch (_) { /* Preserve existing report data when reverse geocoding is unavailable. */ }
+        return false;
+    }
+
+    const mapContainer = getVisibleMapContainer();
+    if (!mapContainer) {
+        if (retryCount < 40) {
+            window.setTimeout(() => panToNotificationReport(report, retryCount + 1), 150);
+        }
+        return false;
+    }
+
+    refreshMapSize();
+
+    const currentZoom = Number(map.getZoom?.());
+    const maxZoom = Number(map.getMaxZoom?.()) || 18;
+    const targetZoom = Math.min(maxZoom, Math.max(15, Number.isFinite(currentZoom) ? currentZoom : 15));
+    const mapOffset = getNotificationMapOffset(mapContainer);
+    let offsetApplied = false;
+
+    const applyMapOffset = () => {
+        if (offsetApplied) return;
+        offsetApplied = true;
+        if (Math.abs(mapOffset.x) < 1 && Math.abs(mapOffset.y) < 1) return;
+        map.panBy([mapOffset.x, mapOffset.y], { animate: true, duration: 0.35 });
+    };
+
+    map.once('moveend', applyMapOffset);
+    window.setTimeout(applyMapOffset, 1000);
+
+    if (typeof map.flyTo === 'function') {
+        map.flyTo(L.latLng(lat, lng), targetZoom, { animate: true, duration: 0.8, easeLinearity: 0.25 });
+    } else {
+        map.setView(L.latLng(lat, lng), targetZoom, { animate: true, duration: 0.8 });
+    }
+    return true;
 }
-
-// New code ends here
-
-window.isPointInPolygon = isPointInPolygon;
-window.ILOILO_CITY_POLYGON = ILOILO_CITY_POLYGON;
