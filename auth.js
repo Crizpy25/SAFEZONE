@@ -142,62 +142,26 @@ async function handleRegister(event) {
             submitBtn.textContent = 'Creating account...';
         }
 
-        const { data: existingEmail, error: emailLookupError } = await db
-            .from('admins')
-            .select('id')
-            .eq('email', email)
-            .maybeSingle();
-        if (emailLookupError) throw emailLookupError;
-        if (existingEmail) {
-            showError('Email already exists');
-            return;
-        }
-
-        const { data: existingUser, error: usernameLookupError } = await db
-            .from('admins')
-            .select('id')
-            .eq('username', username)
-            .maybeSingle();
-        if (usernameLookupError) throw usernameLookupError;
-        if (existingUser) {
-            showError('Username already exists');
-            return;
-        }
-
-        const { data: authData, error: authError } = await db.auth.signUp({
-            email,
-            password,
-            options: {
-                data: { fullname, username }
+        const { data: registered, error } = await db.functions.invoke('register-admin', {
+            body: {
+                fullname,
+                email,
+                username,
+                password,
+                confirmPassword
             }
         });
 
-        if (authError) throw authError;
-
-        const authUserId = authData?.user?.id || null;
-        const storedPassword = typeof bcrypt !== 'undefined'
-            ? bcrypt.hashSync(password, 6)
-            : password;
-        const { data: inserted, error } = await db.from('admins').insert([{
-            fullname,
-            email,
-            username,
-            password: storedPassword,
-            auth_user_id: authUserId,
-            role: 'admin',
-            is_online: false,
-            is_logged_in: false,
-            call_status: 'offline',
-            peer_id: null,
-            last_seen: new Date().toISOString(),
-            created_at: new Date().toISOString()
-        }]).select('id').maybeSingle();
-
         if (error) {
-            showError(error.message || 'Error creating account');
+            let message = error.message || 'Unable to create account';
+            try {
+                const context = await error.context?.json();
+                message = context?.error || context?.message || message;
+            } catch (_) { /* use the default function error */ }
+            showError(message);
             return;
         }
-        if (!inserted) {
+        if (!registered?.account) {
             showError('Account was not added to the admins table');
             return;
         }

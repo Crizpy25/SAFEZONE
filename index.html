@@ -8,12 +8,13 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script src="https://unpkg.com/@metered-ca/realtime/dist/index.umd.js"></script>
+    <script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="auth.js?v=20261206-rolebadge"></script>
     <script src="map.js?v=20261206-activitylog-descriptions"></script>
     <script src="geocoding.js?v=20261203-responder-location"></script>
-    <script src="app.js?v=20261206-dispatcher-reports"></script>
-    <script src="metered-call.js?v=20261203-callfix" data-metered-call-loader="true"></script>
+    <script src="app.js?v=20261210-callrecords-columns"></script>
+    <script src="metered-call.js?v=20261210-callfix" data-metered-call-loader="true"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Inter:wght:wght@400;500;600;700&display=swap');
 
@@ -611,16 +612,14 @@
                         <table class="min-w-full divide-y divide-slate-200">
                         <thead class="bg-slate-100/80">
                             <tr>
-                                <th class="w-[20%] px-5 py-4 text-left text-xs font-bold uppercase tracking-wider text-slate-500">Date</th>
-                                <th class="w-[16%] px-5 py-4 text-left text-xs font-bold uppercase tracking-wider text-slate-500">Time</th>
-                                <th class="w-[16%] px-5 py-4 text-left text-xs font-bold uppercase tracking-wider text-slate-500">Status</th>
-                                <th class="w-[24%] px-5 py-4 text-left text-xs font-bold uppercase tracking-wider text-slate-500">Handled By</th>
-                                <th class="w-[24%] px-5 py-4 text-left text-xs font-bold uppercase tracking-wider text-slate-500">Device ID</th>
+                                <th class="w-1/3 px-5 py-4 text-left text-xs font-bold uppercase tracking-wider text-slate-500">Date</th>
+                                <th class="w-1/3 px-5 py-4 text-left text-xs font-bold uppercase tracking-wider text-slate-500">Time</th>
+                                <th class="w-1/3 px-5 py-4 text-left text-xs font-bold uppercase tracking-wider text-slate-500">Status</th>
                             </tr>
                         </thead>
                             <tbody id="callRecordsBody" class="divide-y divide-slate-100 bg-white">
                                 <tr>
-                                    <td colspan="5" class="px-5 py-10 text-center text-sm text-slate-400">Loading...</td>
+                                    <td colspan="3" class="px-5 py-10 text-center text-sm text-slate-400">Loading...</td>
                                 </tr>
                             </tbody>
                         </table>
@@ -1029,7 +1028,7 @@
                     <div id="stationLocationMap" class="h-64 w-full rounded-lg border border-slate-200 bg-slate-100 sm:h-72"></div>
                 </div>
                 <div class="flex justify-end gap-2 border-t border-slate-200 pt-4">
-                    <button type="button" onclick="closeStationModal()" class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-100">Cancel</button>
+                    <button type="button" onclick="closeStationModal()" class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-100">Cancel</button>
                     <button id="stationSubmitButton" type="submit" class="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-blue-500">Save Station</button>
                 </div>
             </form>
@@ -1091,6 +1090,6 @@
 
         /* legacy station routing support */
     </script>
-    <script src="webrtc.js?v=20261202-callfix"></script>
+    <script src="webrtc.js?v=20261210-callfix4"></script>
 </body>
 </html>

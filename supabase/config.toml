@@ -14,3 +14,7 @@ verify_jwt = false
 # The function validates the custom public.admins account and creates the
 # Supabase Auth session server-side.
 verify_jwt = false
+
+[functions.register-admin]
+# Public registration is protected by server-side validation and duplicate checks.
+verify_jwt = false

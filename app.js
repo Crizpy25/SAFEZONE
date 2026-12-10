@@ -914,14 +914,12 @@ window.openLightbox = function(url) {
             const range = document.getElementById('analyticsRange')?.value || 'all';
             const start = analyticsStartDate(range);
             let incidentQuery = window.supabaseClient.from('incidents').select('*');
-            let callQuery = window.supabaseClient.from('emergency_alerts').select('*');
             if (start) {
                 incidentQuery = incidentQuery.gte('created_at', start.toISOString());
-                callQuery = callQuery.gte('created_at', start.toISOString());
             }
 
-            const [{ data, error }, { data: callData, error: callError }] = await Promise.all([incidentQuery, callQuery]);
-            renderCallAnalytics(Array.isArray(callData) ? callData : [], callError);
+            const [{ data, error }, callResult] = await Promise.all([incidentQuery, fetchCallRecords({ start })]);
+            renderCallAnalytics(Array.isArray(callResult.data) ? callResult.data : [], callResult.error);
 
             if (error) {
                 if (summary) summary.textContent = 'Unable to load analytics.';
@@ -1436,41 +1434,98 @@ window.openLightbox = function(url) {
         }
 
         function callRecordTimestamp(record) {
-            const value = record?.received_at || record?.created_at || record?.timestamp;
+            const value = record?.initiated_at
+                || record?.call_started_at
+                || record?.call_initiated_at
+                || record?.received_at
+                || record?.created_at
+                || record?.timestamp;
             if (!value) return null;
-            const date = parseSupabaseTimestamp ? parseSupabaseTimestamp(value) : new Date(value);
+            const date = typeof parseSupabaseTimestamp === 'function' ? parseSupabaseTimestamp(value) : new Date(value);
             return Number.isNaN(date.getTime()) ? null : date;
         }
 
         function callRecordStatus(record) {
-            const status = String(record?.status || '').toLowerCase().trim();
-            if (status.includes('cancel') || status.includes('reject') || status.includes('declin')) return 'Cancelled';
-            if (status.includes('accept') || status.includes('answer') || status.includes('ongoing') || status.includes('resolved') || status.includes('complet')) return 'Answered';
-            return 'Pending';
+            const status = String(record?.call_status || record?.status || '').toLowerCase().trim();
+            if (status.includes('declin') || status.includes('cancel') || status.includes('reject')) return 'Declined';
+            if (status.includes('miss')) return 'Missed';
+            if (status.includes('fail') || status.includes('error')) return 'Failed';
+            if (status.includes('active') || status.includes('ongoing') || status.includes('connect') || status.includes('answer') || status.includes('accept')) return 'Active';
+            if (status.includes('complet') || status.includes('resolv') || status.includes('end')) return 'Completed';
+            return 'Ringing';
+        }
+
+        function normalizeCallRecord(record) {
+            if (!record) return record;
+            return {
+                ...record,
+                id: record.call_id || record.id,
+                initiated_at: record.initiated_at || record.call_started_at || record.call_initiated_at || record.received_at || record.created_at,
+                status: record.call_status || record.status,
+                caller_name: record.caller_name || record.caller_phone || record.device_id || record.caller_fullname || 'External caller',
+                caller_role: record.caller_role || (record.caller_account_id ? 'admin' : 'external'),
+                recipient_name: record.recipient_name || record.answered_by_admin_fullname || record.handled_by_admin_name || record.handled_by || 'Not assigned',
+                recipient_role: record.recipient_role || (record.recipient_account_id ? 'admin' : null),
+                duration_seconds: Number(record.duration_seconds ?? record.call_duration_seconds ?? 0) || 0
+            };
+        }
+
+        async function fetchCallRecords({ limit = 500, start = null } = {}) {
+            let query = window.supabaseClient
+                .from('emergency_alerts')
+                .select('*')
+                .order('created_at', { ascending: false })
+                .limit(limit);
+            if (start) query = query.gte('created_at', start.toISOString());
+            const result = await query;
+            if (result.error) {
+                console.error('[CALL DEBUG] emergency_alerts call retrieval failed:', result.error);
+                console.error('[CALL DEBUG] Database access details:', {
+                    code: result.error.code,
+                    message: result.error.message,
+                    details: result.error.details,
+                    hint: result.error.hint
+                });
+            } else {
+                console.log('[CALL DEBUG] emergency_alerts call retrieval succeeded:', (result.data || []).length);
+            }
+            return { data: (result.data || []).map(normalizeCallRecord), error: result.error };
+        }
+
+        let callRecordsChannel = null;
+        function subscribeToCallRecordChanges() {
+            if (!window.supabaseClient || callRecordsChannel) return;
+            callRecordsChannel = window.supabaseClient
+                .channel(`safezone-emergency-alerts-calls-${sessionStorage.getItem('adminUserID') || 'session'}`)
+                .on('postgres_changes', { event: '*', schema: 'public', table: 'emergency_alerts' }, () => {
+                    if (document.getElementById('view-calls')?.classList.contains('hidden')) return;
+                    window.renderCallRecords?.().catch(error => console.error('[Call Records] Realtime refresh failed:', error));
+                })
+                .subscribe((status, error) => {
+                    if (error) console.warn('[Call Records] Realtime subscription failed:', error);
+                    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') callRecordsChannel = null;
+                });
         }
 
         async function renderCallRecords() {
             const body = document.getElementById('callRecordsBody');
             const count = document.getElementById('callRecordCount');
             if (!body) return;
+            subscribeToCallRecordChanges();
 
-            body.innerHTML = '<tr><td colspan="5" class="px-5 py-10 text-center text-sm text-slate-400">Loading calls...</td></tr>';
+            body.innerHTML = '<tr><td colspan="3" class="px-5 py-10 text-center text-sm text-slate-400">Loading calls...</td></tr>';
             if (count) count.textContent = 'Loading calls...';
 
             if (!window.supabaseClient) {
-                body.innerHTML = '<tr><td colspan="5" class="px-5 py-10 text-center text-sm text-red-500">Call database is unavailable.</td></tr>';
+                body.innerHTML = '<tr><td colspan="3" class="px-5 py-10 text-center text-sm text-red-500">Call database is unavailable.</td></tr>';
                 if (count) count.textContent = 'Unavailable';
                 return;
             }
 
-            const { data, error } = await window.supabaseClient
-                .from('emergency_alerts')
-                .select('*')
-                .order('created_at', { ascending: false })
-                .limit(500);
+            const { data, error } = await fetchCallRecords();
 
             if (error) {
-                body.innerHTML = `<tr><td colspan="5" class="px-5 py-10 text-center text-sm text-red-500">${escapeHtml(error.message)}</td></tr>`;
+                body.innerHTML = `<tr><td colspan="3" class="px-5 py-10 text-center text-sm text-red-500">${escapeHtml(error.message)}</td></tr>`;
                 if (count) count.textContent = 'Unable to load calls';
                 return;
             }
@@ -1479,27 +1534,22 @@ window.openLightbox = function(url) {
             if (count) count.textContent = `${records.length} ${records.length === 1 ? 'call' : 'calls'}`;
 
             if (!records.length) {
-                body.innerHTML = '<tr><td colspan="5" class="px-5 py-12 text-center text-sm text-slate-500">No call records found.</td></tr>';
+                body.innerHTML = '<tr><td colspan="3" class="px-5 py-12 text-center text-sm text-slate-500">No call records found.</td></tr>';
                 return;
             }
 
             body.innerHTML = records.map((record, index) => {
                 const date = callRecordTimestamp(record);
                 const status = callRecordStatus(record);
-                const statusStyle = status === 'Answered'
+                const statusStyle = status === 'Active' || status === 'Completed'
                     ? 'bg-emerald-100 text-emerald-700 ring-emerald-600/20'
-                    : status === 'Cancelled'
+                    : status === 'Declined' || status === 'Failed'
                         ? 'bg-slate-100 text-slate-700 ring-slate-500/20'
                         : 'bg-amber-100 text-amber-700 ring-amber-600/20';
-                const handledBy = record.handled_by || record.answered_by_admin_fullname || 'Not assigned';
-                const deviceId = record.device_id || record.deviceId || record.reporter_device_id || 'N/A';
-
                 return `<tr class="cursor-pointer hover:bg-slate-50" data-call-index="${index}" role="button" tabindex="0">
                     <td class="whitespace-nowrap px-5 py-4 text-sm font-semibold text-slate-800">${date ? escapeHtml(formatDate(date)) : '-'}</td>
                     <td class="whitespace-nowrap px-5 py-4 text-sm text-slate-600">${date ? escapeHtml(formatTime(date)) : '-'}</td>
                     <td class="whitespace-nowrap px-5 py-4"><span class="inline-flex rounded-full px-2.5 py-1 text-xs font-bold ring-1 ring-inset ${statusStyle}">${escapeHtml(status)}</span></td>
-                    <td class="whitespace-nowrap px-5 py-4 text-sm text-slate-700">${escapeHtml(handledBy)}</td>
-                    <td class="whitespace-nowrap px-5 py-4 text-sm text-slate-600">${escapeHtml(deviceId)}</td>
                 </tr>`;
             }).join('');
 
@@ -1594,11 +1644,11 @@ window.openLightbox = function(url) {
 
         function getReportStatusBadge(status) {
             const styles = {
-                ACTIVE: 'bg-sky-100 text-sky-700',
-                'EN ROUTE': 'bg-amber-100 text-amber-700',
-                RESPONDING: 'bg-amber-100 text-amber-700',
-                RESOLVED: 'bg-emerald-100 text-emerald-700',
-                CANCELLED: 'bg-slate-100 text-slate-700'
+                ACTIVE: 'bg-sky-500 text-sky-700',
+                'EN ROUTE': 'bg-amber-500 text-amber-700',
+                RESPONDING: 'bg-amber-500 text-amber-700',
+                RESOLVED: 'bg-emerald-500 text-emerald-700',
+                CANCELLED: 'bg-slate-500 text-slate-700'
             };
             const normalized = normalizeReportStatus(status);
             return `<span class="inline-flex rounded-full px-2.5 py-1 text-xs font-bold ${styles[normalized]}">${normalized.charAt(0) + normalized.slice(1).toLowerCase()}</span>`;
@@ -2044,28 +2094,37 @@ window.openLightbox = function(url) {
 
             const date = callRecordTimestamp(record);
             const status = callRecordStatus(record);
-            const statusStyles = status === 'Answered'
+            const statusStyles = status === 'Active' || status === 'Completed'
                 ? 'bg-emerald-100 text-emerald-700'
-                : status === 'Cancelled'
+                : status === 'Declined' || status === 'Failed'
                     ? 'bg-slate-100 text-slate-700'
                     : 'bg-amber-100 text-amber-700';
-            const handledBy = record.handled_by || record.answered_by_admin_fullname || 'Not assigned';
-            const deviceId = record.device_id || record.deviceId || record.reporter_device_id || 'N/A';
+            const caller = `${record.caller_name || 'Unknown'}${record.caller_role ? ` (${record.caller_role})` : ''}`;
+            const recipient = `${record.recipient_name || 'Not assigned'}${record.recipient_role ? ` (${record.recipient_role})` : ''}`;
+            const startedAt = record.started_at || record.call_started_at;
+            const startedDate = startedAt ? parseSupabaseTimestamp(startedAt) : null;
+            const endedAt = record.ended_at || record.call_ended_at;
+            const endedDate = endedAt ? parseSupabaseTimestamp(endedAt) : null;
+            const durationSeconds = Number(record.duration_seconds ?? record.call_duration_seconds ?? 0) || 0;
+            const duration = `${Math.floor(durationSeconds / 60)}:${String(durationSeconds % 60).padStart(2, '0')}`;
 
             if (title) title.textContent = `Call Information - ${date ? formatDate(date) + ' ' + formatTime(date) : '-'}`;
             content.innerHTML = `
                 <dl class="grid gap-3 sm:grid-cols-2">
-                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Call ID</dt><dd class="mt-1 break-words text-sm text-slate-800">${escapeHtml(record.id || '-')}</dd></div>
+                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Call ID</dt><dd class="mt-1 break-words text-sm text-slate-800">${escapeHtml(record.id || record.call_id || '-')}</dd></div>
                     <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate500">Status</dt><dd class="mt-1"><span class="rounded-full px-2 py-0.5 text-xs font-semibold ${statusStyles}">${escapeHtml(status)}</span></dd></div>
                     <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Date</dt><dd class="mt-1 text-sm text-slate-800">${escapeHtml(date ? formatDate(date) : '-')}</dd></div>
                     <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Time</dt><dd class="mt-1 text-sm text-slate-800">${escapeHtml(date ? formatTime(date) : '-')}</dd></div>
-                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Handled By</dt><dd class="mt-1 text-sm text-slate-800">${escapeHtml(handledBy)}</dd></div>
-                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Device ID</dt><dd class="mt-1 break-words text-sm text-slate-800">${escapeHtml(deviceId)}</dd></div>
+                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Caller</dt><dd class="mt-1 text-sm text-slate-800">${escapeHtml(caller)}</dd></div>
+                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Recipient</dt><dd class="mt-1 text-sm text-slate-800">${escapeHtml(recipient)}</dd></div>
+                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Started</dt><dd class="mt-1 text-sm text-slate-800">${escapeHtml(startedDate && !Number.isNaN(startedDate.getTime()) ? `${formatDate(startedDate)} ${formatTime(startedDate)}` : '-')}</dd></div>
+                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Ended</dt><dd class="mt-1 text-sm text-slate-800">${escapeHtml(endedDate && !Number.isNaN(endedDate.getTime()) ? `${formatDate(endedDate)} ${formatTime(endedDate)}` : '-')}</dd></div>
+                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Duration</dt><dd class="mt-1 text-sm text-slate-800">${escapeHtml(duration)}</dd></div>
+                    ${record.device_id ? `<div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Device ID</dt><dd class="mt-1 break-words text-sm text-slate-800">${escapeHtml(record.device_id)}</dd></div>` : ''}
                     ${record.latitude != null || record.lat != null ? `<div class="rounded-lg border border-slate-200 bg-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Latitude</dt><dd class="mt-1 text-sm text-slate-800">${escapeHtml(record.latitude ?? record.lat)}</dd></div>` : ''}
                     ${record.longitude != null || record.long != null ? `<div class="rounded-lg border border-slate-50 p-3"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Longitude</dt><dd class="mt-1 text-sm text-slate-800">${escapeHtml(record.longitude ?? record.long)}</dd></div>` : ''}
                     ${record.description ? `<div class="rounded-lg border border-slate-200 bg-slate-50 p-3 sm:col-span-2"><dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Description</dt><dd class="mt-2 whitespace-pre-wrap text-sm leading-6 text-slate-800">${escapeHtml(record.description)}</dd></div>` : ''}
                 </dl>`;
-
             modal.classList.remove('hidden');
             modal.classList.add('flex');
             document.body.style.overflow = 'hidden';

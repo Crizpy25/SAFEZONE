@@ -31,7 +31,9 @@ const MEDIA_CONNECTION_TIMEOUT_MS = 15000;
 // Callers in the deployed clients use both `ringing` and the older `active`
 // value while waiting for an admin. Treat every supported waiting status as
 // ringable so Realtime and the polling fallback behave identically.
-const RINGING_ALERT_STATUSES = new Set(['ringing', 'pending', 'active']);
+const RINGING_ALERT_STATUSES = new Set([
+    'ringing', 'pending', 'active', 'calling', 'incoming', 'initiated', 'waiting', 'requested', 'request'
+]);
 const TERMINAL_ALERT_STATUSES = new Set(['ended', 'cancelled', 'canceled', 'failed', 'missed', 'expired', 'completed', 'resolved', 'closed']);
 
 // Per-admin state container
@@ -112,10 +114,17 @@ function cacheDomReferences() {
 
 function bindAnswerButton() {
     const button = document.getElementById('answerCallButton');
-    if (!button || button.dataset.answerHandlerBound === 'true') return;
-    button.dataset.answerHandlerBound = 'true';
-    button.addEventListener('click', acceptCall);
     dom.answerCallButton = button;
+    if (!button) return;
+
+    // The incoming controls are rebuilt when the "already answered" notice
+    // is shown and when a new call arrives. Reassign the handler to the current
+    // button node each time, matching the working Cancel-button behavior.
+    button.onclick = event => {
+        event.preventDefault();
+        event.stopPropagation();
+        acceptCall().catch(error => console.error('[Admin Call] Accept handler failed:', error));
+    };
 }
 
 function bindCancelButton() {
@@ -133,7 +142,8 @@ function bindCancelButton() {
 
 function enableAnswerButton() {
     bindAnswerButton();
-    const button = dom.answerCallButton;
+    const button = document.getElementById('answerCallButton');
+    dom.answerCallButton = button;
     if (!button) return;
     button.disabled = false;
     button.removeAttribute('aria-disabled');
@@ -552,7 +562,15 @@ function handleIncomingPeerCallUI(deviceId) {
 }
 
 function isEndedEmergencyAlert(record) {
-    return TERMINAL_ALERT_STATUSES.has(String(record?.status || '').toLowerCase().trim());
+    const status = String(record?.call_status || record?.status || '').toLowerCase().trim();
+    return TERMINAL_ALERT_STATUSES.has(status);
+}
+
+function getEmergencyCallStatus(record) {
+    // The live table currently stores waiting calls in `status` (for example
+    // `pending`) and leaves `call_status` null. Older app versions may use
+    // `call_status`, so keep it as the first/legacy-compatible field.
+    return String(record?.call_status || record?.status || '').toLowerCase().trim();
 }
 
 function getEmergencyAlertTimestamp(record) {
@@ -567,8 +585,22 @@ function getAlertHandlerAdminId(record) {
         ?? null;
 }
 
+function getEmergencyAlertRecipient(record) {
+    return {
+        accountId: record?.recipient_account_id ?? record?.recipient_admin_id ?? record?.recipient_dispatcher_id ?? record?.recipient_id ?? null,
+        role: record?.recipient_role ?? record?.recipient_account_role ?? record?.recipient_type ?? null,
+        peerId: record?.recipient_peer_id ?? null
+    };
+}
+
 function getCallerDisplayId(record) {
-    const value = record?.device_id || record?.deviceId || record?.caller_phone || null;
+    const value = record?.device_id
+        ?? record?.deviceId
+        ?? record?.caller_account_id
+        ?? record?.caller_phone
+        ?? record?.caller_peer_id
+        ?? record?.peer_id
+        ?? null;
     const normalized = String(value || '').trim().toLowerCase();
     return !normalized || ['no number', 'no phone number', 'unknown', 'n/a', 'none'].includes(normalized)
         ? null
@@ -576,12 +608,142 @@ function getCallerDisplayId(record) {
 }
 
 function isInsideIloiloCityLocation(latitude, longitude) {
+    if (latitude == null || longitude == null || latitude === '' || longitude === '') return true;
     const lat = Number(latitude);
     const lng = Number(longitude);
-    return Number.isFinite(lat)
-        && Number.isFinite(lng)
-        && typeof window.isPointInPolygon === 'function'
-        && window.isPointInPolygon(lat, lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return true;
+    if (typeof window.isPointInPolygon !== 'function') return true;
+    return window.isPointInPolygon(lat, lng);
+}
+
+async function clearAdminSession() {
+    if (!adminState.adminId || !window.supabaseClient) return;
+    const peerId = adminState.peerId;
+    try {
+        await window.supabaseClient.from('admins').update({
+            is_online: false,
+            is_logged_in: false,
+            call_status: CALL_STATUS.offline,
+            peer_id: null,
+            last_seen: new Date().toISOString()
+        }).eq('id', adminState.adminId);
+    } catch (error) {
+        console.error('[AdminSession] Failed to clear admin session:', error);
+    } finally {
+        console.log('[AdminSession] Session cleared:', { adminId: adminState.adminId, peerId });
+    }
+}
+
+async function restoreAvailableAdminState(reason = 'restore') {
+    if (!adminState.adminId || !window.supabaseClient) return;
+    if (adminState.callState !== CALL_STATES.IDLE) return;
+    const { error } = await window.supabaseClient.from('admins').update({
+        is_online: true,
+        is_logged_in: true,
+        call_status: CALL_STATUS.available,
+        peer_id: adminState.peerId,
+        last_seen: new Date().toISOString()
+    }).eq('id', adminState.adminId);
+    if (error) console.error('[AdminSession] Failed to restore available state:', { reason, error });
+    else console.log('[AdminSession] Available state restored:', { reason, adminId: adminState.adminId, peerId: adminState.peerId });
+}
+
+async function refreshCurrentIncomingAlert(callId) {
+    if (!window.supabaseClient || !callId) throw new Error('Cannot refresh incoming call without its alert ID');
+    const { data, error } = await window.supabaseClient
+        .from('emergency_alerts').select('*').eq('id', callId).maybeSingle();
+    if (error) {
+        console.error('[Incoming Call] Failed to refresh alert before claim:', { callId, code: error.code, message: error.message, details: error.details, hint: error.hint });
+        throw error;
+    }
+    if (!data) throw new Error('Incoming call no longer exists');
+    if (isEndedEmergencyAlert(data) || data.accepted_at || getAlertHandlerAdminId(data)) {
+        throw new Error('Incoming call already ended or was claimed by another dispatcher');
+    }
+    adminState.incomingAlert = data;
+    adminState.activeAlertId = data.id;
+    adminState.incomingCallId = String(data.id);
+    adminState.callerPeerId = data.caller_peer_id || data.peer_id || adminState.callerPeerId;
+    console.log('[Incoming Call] Refreshed alert before claim:', {
+        callId,
+        status: getEmergencyCallStatus(data),
+        recipientAccountId: data.recipient_account_id ?? null,
+        recipientRole: data.recipient_role ?? null
+    });
+    return data;
+}
+
+async function claimIncomingCall(callId) {
+    if (!window.supabaseClient || !callId || !adminState.adminId) {
+        console.error('[Admin Call] Claim prerequisites missing:', { callId, hasSupabase: Boolean(window.supabaseClient), adminId: adminState.adminId });
+        return false;
+    }
+
+    try {
+        let result = await window.supabaseClient.rpc('claim_emergency_call', {
+            p_alert_id: Number(callId),
+            p_admin_id: Number(adminState.adminId),
+            p_admin_peer_id: String(adminState.peerId || '')
+        });
+
+        if (result.error?.code === 'PGRST202') {
+            console.warn('[Admin Call] claim_emergency_call RPC unavailable; using table fallback');
+            result = await window.supabaseClient
+                .from('emergency_alerts')
+                .update({
+                    status: 'accepted',
+                    answered_by_admin_id: Number(adminState.adminId),
+                    answered_by_admin_fullname: sessionStorage.getItem('adminFullName') || null,
+                    answered_by_peer_id: String(adminState.peerId || ''),
+                    accepted_at: new Date().toISOString()
+                })
+                .eq('id', Number(callId))
+                .in('status', ['ringing', 'pending', 'active', 'calling', 'incoming', 'initiated', 'waiting', 'requested', 'request'])
+                .is('answered_by_admin_id', null)
+                .is('accepted_at', null)
+                .select('*')
+                .maybeSingle();
+        } else if (result.error) {
+            throw result.error;
+        }
+
+        const claimedRecord = Array.isArray(result.data) ? result.data[0] : result.data;
+        if (!claimedRecord) {
+            console.warn('[Admin Call] Call was claimed by another dispatcher:', { callId, adminId: adminState.adminId });
+            adminState.claimedAlertIds.add(String(callId));
+            handleCallAcceptedBroadcast(String(callId), 'another-admin');
+            return false;
+        }
+
+        adminState.claimedCallId = String(claimedRecord.id || callId);
+        adminState.activeAlertId = String(claimedRecord.id || callId);
+        adminState.incomingCallId = String(claimedRecord.id || callId);
+        adminState.incomingAlert = claimedRecord;
+        adminState.claimedAlertIds.add(String(callId));
+        await broadcastSignaling('call-claim', {
+            callId: String(callId),
+            adminId: String(adminState.adminId),
+            peerId: String(adminState.peerId || '')
+        });
+        console.log('[Admin Call] Incoming call claimed:', {
+            callId,
+            adminId: adminState.adminId,
+            peerId: adminState.peerId,
+            status: getEmergencyCallStatus(claimedRecord)
+        });
+        return true;
+    } catch (error) {
+        console.error('[Admin Call] Claim failed:', {
+            callId,
+            adminId: adminState.adminId,
+            code: error?.code || null,
+            message: error?.message || String(error),
+            details: error?.details || null,
+            hint: error?.hint || null,
+            error
+        });
+        return false;
+    }
 }
 
 function maintainOwnedAcceptedCall(record) {
@@ -614,7 +776,7 @@ function handleEmergencyAlertIncomingCall(record, { source = 'unknown', eventTyp
     const longitude = record?.longitude ?? record?.long ?? record?.lng;
     const handledByAdminId = getAlertHandlerAdminId(record);
     const wasAlreadyAccepted = Boolean(record?.accepted_at || record?.handled_at || handledByAdminId || record?.handled_by);
-    const normalizedStatus = String(record?.status || '').toLowerCase().trim();
+    const normalizedStatus = getEmergencyCallStatus(record);
     console.log('[Call Debug] Caller device ID:', callerDeviceId);
     console.log('[Call Debug] Caller peer ID:', callerPeerId);
     console.log('[Call Debug] Coordinates:', { latitude, longitude });
@@ -627,13 +789,37 @@ function handleEmergencyAlertIncomingCall(record, { source = 'unknown', eventTyp
         console.warn('[Call Debug] Incoming call rejected because: alert ID is missing');
         return;
     }
+    const recipient = getEmergencyAlertRecipient(record);
+    console.log('[Incoming Call] Detected recipient:', {
+        accountId: recipient.accountId,
+        role: recipient.role,
+        peerId: recipient.peerId,
+        callerAccountId: record?.caller_account_id ?? null,
+        callerDeviceId: callerDeviceId,
+        callerPeerId,
+        status: getEmergencyCallStatus(record),
+        rawStatus: record?.status ?? null,
+        rawCallStatus: record?.call_status ?? null,
+        currentAdminId: adminState.adminId,
+        currentRole: sessionStorage.getItem('adminRole') || window.safezoneAssignedRole || null
+    });
+    if (!isCallForCurrentAccount(record)) {
+        console.log('[Incoming Call] Record belongs to another account/role; ignoring:', {
+            callId: record.id,
+            recipient,
+            currentAdminId: adminState.adminId
+        });
+        return;
+    }
     const isCurrentAlert = String(adminState.activeAlertId || '') === String(record.id)
         || String(adminState.incomingAlert?.id || '') === String(record.id);
-    if (!isInsideIloiloCityLocation(latitude, longitude)) {
-        if (isCurrentAlert) {
-            endCurrentCall('outside-iloilo-city', { notifyRemote: false, updateStatus: false });
-        }
-        console.warn('[Incoming Call] Rejected alert outside Iloilo City:', { alertId: record.id, latitude, longitude });
+    if (adminState.callState === CALL_STATES.RINGING && isCurrentAlert) {
+        console.log('[Incoming Call] Duplicate suppressed for already displayed call:', {
+            callId: record.id,
+            callerPeerId,
+            status: normalizedStatus
+        });
+        adminState.incomingAlert = record;
         return;
     }
     if (isEndedEmergencyAlert(record)) {
@@ -806,7 +992,7 @@ async function subscribeToActiveAlertLifecycle(callId) {
         }, payload => {
             const record = payload.new || payload.old;
             const eventCallId = String(record?.id || '');
-            const status = String(record?.status || '').toLowerCase().trim();
+            const status = getEmergencyCallStatus(record);
             const activeCallId = String(adminState.activeAlertId || adminState.activeCallRecordId || adminState.incomingCallId || adminState.claimedCallId || '');
             console.log('[Admin Call] Active-call realtime update:', { eventType: payload.eventType, eventCallId, activeCallId, status });
             if (!eventCallId || eventCallId !== activeCallId) return;
@@ -818,292 +1004,10 @@ async function subscribeToActiveAlertLifecycle(callId) {
         });
     adminState.activeAlertChannel = channel;
     channel.subscribe((status, error) => {
-        console.log('[Admin Call] Active-call subscription:', { callId: normalizedCallId, status, error: error || null });
-    });
-}
-
-async function claimIncomingCall(callId) {
-    const normalizedCallId = String(callId || '');
-    if (!normalizedCallId || !adminState.adminId || !adminState.peerId) {
-        throw new Error('Cannot claim call because the call or admin identity is missing');
-    }
-
-    if (adminState.claimedCallId === normalizedCallId) return true;
-    if (!window.supabaseClient || !adminState.activeAlertId) throw new Error('The database claim service is unavailable');
-
-    console.log(`[Admin Call] Atomically claiming call: ${normalizedCallId}`);
-    const { data, error } = await window.supabaseClient.rpc('claim_emergency_call', {
-        p_alert_id: Number(adminState.activeAlertId),
-        p_admin_id: Number(adminState.adminId),
-        p_admin_peer_id: String(adminState.peerId)
-    });
-
-    let claimedRecord = null;
-    if (error?.code === 'PGRST202') {
-        claimedRecord = await fallbackClaimIncomingCall(normalizedCallId);
-    } else {
-        if (error) throw new Error(`Emergency alert claim failed: ${error.message}`);
-        claimedRecord = Array.isArray(data) ? data[0] : data;
-        if (!claimedRecord) claimedRecord = await fallbackClaimIncomingCall(normalizedCallId);
-    }
-    const handledByAdminId = getAlertHandlerAdminId(claimedRecord);
-    console.log('[Answer] Claim result:', claimedRecord || null);
-    console.log('[Answer] Handler admin:', handledByAdminId);
-    console.log('[Answer] Current admin:', adminState.adminId);
-    if (!claimedRecord || String(handledByAdminId) !== String(adminState.adminId)) {
-        handleCallAcceptedBroadcast(normalizedCallId, null);
-        return false;
-    }
-
-    adminState.claimedCallId = normalizedCallId;
-    adminState.incomingAlert = claimedRecord;
-    adminState.activeAlertId = claimedRecord.id;
-    adminState.callerPeerId = claimedRecord.caller_peer_id || claimedRecord.peer_id || adminState.callerPeerId;
-    await subscribeToActiveAlertLifecycle(normalizedCallId);
-    await broadcastSignaling('call-accepted', {
-        callId: normalizedCallId,
-        acceptedBy: String(adminState.adminId),
-        acceptedPeerId: adminState.peerId
-    });
-
-    console.log('[Admin Call] Call claimed successfully');
-    return true;
-}
-
-async function fallbackClaimIncomingCall(callId) {
-    if (!window.supabaseClient || !adminState.adminId) return null;
-
-    let adminName = null;
-    try {
-        const { data: adminRow } = await window.supabaseClient
-            .from('admins')
-            .select('fullname')
-            .eq('id', adminState.adminId)
-            .maybeSingle();
-        adminName = adminRow?.fullname || null;
-    } catch (_) { /* Name is optional. */ }
-
-    const ownershipUpdate = {
-        status: 'pending',
-        answered_by_admin_id: Number(adminState.adminId),
-        answered_by_admin_fullname: adminName,
-        answered_by_peer_id: String(adminState.peerId || ''),
-        handled_by_admin_id: Number(adminState.adminId),
-        handled_by_admin_name: adminName,
-        accepted_at: new Date().toISOString()
-    };
-
-    const { data, error } = await window.supabaseClient
-        .from('emergency_alerts')
-        .update(ownershipUpdate)
-        .eq('id', Number(callId))
-        .in('status', ['ringing', 'pending', 'active'])
-        .is('answered_by_admin_id', null)
-        .is('accepted_at', null)
-        .select('*')
-        .maybeSingle();
-
-    if (error) {
-        console.error('[Answer] Direct fallback claim failed:', error);
-        return null;
-    }
-    return data;
-}
-
-async function validateCallerPeerPresence(callerPeerId, timeoutMs = 2500) {
-    if (!callerPeerId || !adminState.peer?.open || adminState.peer.destroyed) return false;
-    return new Promise(resolve => {
-        let settled = false;
-        let connection = null;
-        const finish = (reachable) => {
-            if (settled) return;
-            settled = true;
-            window.clearTimeout(timeout);
-            try { connection?.close(); } catch (_) { /* ignore */ }
-            resolve(reachable);
-        };
-        const timeout = window.setTimeout(() => finish(false), timeoutMs);
-        try {
-            connection = adminState.peer.connect(String(callerPeerId), {
-                reliable: true,
-                metadata: { type: 'safezone-call-presence-check' }
-            });
-            connection.on('open', () => finish(true));
-            connection.on('error', () => finish(false));
-            connection.on('close', () => finish(false));
-        } catch (_) {
-            finish(false);
-        }
-    });
-}
-
-async function waitForCallerPeerPresence(callerPeerId, { attempts = 4, retryDelayMs = 250 } = {}) {
-    for (let attempt = 1; attempt <= attempts; attempt++) {
-        console.log('[PeerJS] Checking caller registration:', { callerPeerId, attempt, attempts });
-        if (await validateCallerPeerPresence(callerPeerId, 750)) {
-            console.log('[PeerJS] Caller is registered on this signaling server:', callerPeerId);
-            return true;
-        }
-        if (attempt < attempts) {
-            await new Promise(resolve => window.setTimeout(resolve, retryDelayMs));
-        }
-    }
-    return false;
-}
-
-async function refreshCurrentIncomingAlert(callId) {
-    if (!window.supabaseClient || !callId) return adminState.incomingAlert;
-    const { data, error } = await window.supabaseClient
-        .from('emergency_alerts')
-        .select('*')
-        .eq('id', callId)
-        .maybeSingle();
-    if (error) {
-        console.warn('[Answer] Could not refresh current alert before PeerJS lookup:', error);
-        return adminState.incomingAlert;
-    }
-    if (!data) throw new Error(`Emergency call ${callId} no longer exists`);
-    if (isEndedEmergencyAlert(data)) throw new Error(`Emergency call ${callId} already ended`);
-    const handledByAdminId = getAlertHandlerAdminId(data);
-    if (handledByAdminId != null && String(handledByAdminId) !== String(adminState.adminId || '')) {
-        handleCallAcceptedBroadcast(String(callId), String(handledByAdminId));
-        throw new Error(`Emergency call ${callId} was answered by another admin`);
-    }
-    adminState.incomingAlert = data;
-    adminState.callerPeerId = data.caller_peer_id || data.peer_id || adminState.callerPeerId;
-    console.log('[Answer] Refreshed caller PeerJS ID:', adminState.callerPeerId);
-    return data;
-}
-
-async function restoreGenuinelyActiveIncomingCall() {
-    if (!window.supabaseClient || adminState.callState !== CALL_STATES.IDLE) return;
-    console.log('[Call Init] Checking active calls...');
-    const cutoff = new Date(Date.now() - INCOMING_CALL_MAX_AGE_MS).toISOString();
-    const { data, error } = await window.supabaseClient
-        .from('emergency_alerts')
-        .select('*')
-        .in('status', [...RINGING_ALERT_STATUSES])
-        .is('answered_by_admin_id', null)
-        .is('accepted_at', null)
-        .gte('created_at', cutoff)
-        .order('created_at', { ascending: false })
-        .limit(5);
-    if (error) {
-        console.error('[Call Init] Active-call check failed:', error);
-        return;
-    }
-    for (const alert of data || []) {
-        console.log('[Call Init] Alert:', alert?.id, alert?.status);
-        console.log('[Incoming Call] Recent ringing alert restored:', alert.id);
-        handleEmergencyAlertIncomingCall(alert, { source: 'database-restore' });
-        return;
-    }
-    console.log('[Call Init] No genuine active caller found');
-}
-
-async function pollForIncomingEmergencyCalls() {
-    if (!window.supabaseClient || adminState.dispatchPollInFlight || adminState.isDestroyed) return;
-    if (isOnCall() || adminState.callState === CALL_STATES.CONNECTING) return;
-    adminState.dispatchPollInFlight = true;
-    try {
-        const cutoff = new Date(Date.now() - INCOMING_CALL_MAX_AGE_MS).toISOString();
-        const { data, error } = await window.supabaseClient
-            .from('emergency_alerts')
-            .select('*')
-            .in('status', [...RINGING_ALERT_STATUSES])
-            .gte('created_at', cutoff)
-            .order('created_at', { ascending: false })
-            .limit(5);
-        if (error) throw error;
-        const alert = (data || []).find(row => {
-            const id = String(row?.id || '');
-            return id && !adminState.claimedAlertIds.has(id) && !adminState.declinedAlertIds.has(id);
-        });
-        if (alert) handleEmergencyAlertIncomingCall(alert, { source: 'database-poll', eventType: 'INSERT' });
-    } catch (error) {
-        console.error('[Incoming Call] Database polling failed:', error);
-    } finally {
-        adminState.dispatchPollInFlight = false;
-    }
-}
-
-function startIncomingCallPolling() {
-    if (adminState.dispatchPollTimer) return;
-    pollForIncomingEmergencyCalls();
-    adminState.dispatchPollTimer = window.setInterval(pollForIncomingEmergencyCalls, 1000);
-    console.log('[Incoming Call] Database polling fallback started');
-}
-
-function stopIncomingCallPolling() {
-    if (adminState.dispatchPollTimer) window.clearInterval(adminState.dispatchPollTimer);
-    adminState.dispatchPollTimer = null;
-    adminState.dispatchPollInFlight = false;
-}
-
-const INCOMING_CALL_POLL_MS = 1000;
-const DISPATCH_RETRY_MS = 2000;
-
-async function initializeAdminPeer() {
-    if (typeof window.Peer !== 'function') throw new Error('PeerJS library did not load');
-    adminState.isDestroyed = false;
-    await withdrawStalePeerAdvertisement();
-    const requestedPeerId = generatePeerId();
-    console.log('[PeerJS] Admin peer initializing:', requestedPeerId);
-
-    return new Promise((resolve, reject) => {
-        const peer = new window.Peer(requestedPeerId);
-        adminState.peer = peer;
-        installPeerCallHandlers(peer); // Listener exists before this ID is advertised.
-
-        peer.on('open', async (openPeerId) => {
-            adminState.peerReady = true;
-            console.log('[PeerJS] Admin peer open:', openPeerId);
-            try {
-                const session = await registerAdminSession(openPeerId);
-                if (!session) throw new Error('Could not save active Peer ID to Supabase');
-                await logPeerRegistration(openPeerId, 'after peer open');
-                resolve(session);
-            } catch (error) {
-                console.error('[PeerJS] Peer opened but could not be advertised:', { peerId: openPeerId, error });
-                try { peer.destroy(); } catch (_) { /* ignore */ }
-                reject(error);
-            }
-        });
-
-        peer.on('disconnected', () => {
-            adminState.peerReady = false;
-            console.warn('[PeerJS] Admin peer disconnected:', peer.id);
-            removeAdvertisedPeerId(peer.id, 'disconnected').catch(() => {});
-            try { peer.destroy(); } catch (_) { /* ignore */ }
-            if (adminState.peer === peer) adminState.peer = null;
-            schedulePeerReinitialization('disconnected');
-        });
-        peer.on('close', () => {
-            adminState.peerReady = false;
-            console.warn('[PeerJS] Admin peer closed:', peer.id);
-            if (!adminState.isDestroyed) {
-                removeAdvertisedPeerId(peer.id, 'closed').catch(() => {});
-                if (adminState.peer === peer) adminState.peer = null;
-                schedulePeerReinitialization('closed');
-            }
-        });
-        peer.on('error', (error) => {
-            const signalingFailure = ['network', 'server-error', 'socket-error', 'socket-closed', 'disconnected'].includes(error?.type);
-            if (signalingFailure) adminState.peerReady = false;
-            console.error('[PeerJS] Admin peer error:', { type: error?.type, message: error?.message, peerId: peer.id, online: !peer.destroyed });
-            logPeerRegistration(peer.id, `PeerJS error: ${error?.type || 'unknown'}`).catch(() => {});
-            if (error?.type === 'unavailable-id') {
-                removeAdvertisedPeerId(peer.id, 'unavailable-id').catch(() => {});
-            }
-            if (signalingFailure && !adminState.isDestroyed) {
-                try { peer.destroy(); } catch (_) { /* ignore */ }
-                if (adminState.peer === peer) adminState.peer = null;
-                schedulePeerReinitialization(`PeerJS ${error.type}`);
-            }
-        });
-        peer.on('connection', (connection) => {
-            console.log('[PeerJS] Data connection received:', { peerId: peer.id, callerPeerId: connection.peer });
-            connection.close(); // Calls use PeerJS MediaConnection, not an unused data channel.
+        console.log('[Admin Call] Active-call subscription:', {
+            callId: normalizedCallId,
+            status,
+            error: error ? { message: error.message || String(error), code: error.code || null } : null
         });
     });
 }
@@ -1120,128 +1024,8 @@ async function setCallStatus(status) {
             .eq('id', adminState.adminId);
         if (error) throw error;
         console.log('[CallStatus] Updated:', status, 'admin:', adminState.adminId);
-    } catch (err) {
-        console.error('Failed to update call status:', err);
-    }
-}
-
-async function restoreAvailableAdminState(reason) {
-    if (!adminState.adminId || !adminState.peerId || !adminState.peerReady || isOnCall() || adminState.callState !== CALL_STATES.IDLE) return;
-    try {
-        const { error } = await window.supabaseClient
-            .from('admins')
-            .update({
-                is_online: true,
-                is_logged_in: true,
-                call_status: CALL_STATUS.available,
-                peer_id: adminState.peerId,
-                last_seen: new Date().toISOString()
-            })
-            .eq('id', adminState.adminId);
-        if (error) throw error;
-        console.log('[AdminSession] Restored available peer state:', { reason, adminId: adminState.adminId, peerId: adminState.peerId });
     } catch (error) {
-        console.error('[AdminSession] Failed to restore available peer state:', { reason, error });
-    }
-}
-
-async function clearAdminSession() {
-    if (!adminState.adminId || !window.supabaseClient) return;
-    try {
-        await window.supabaseClient
-            .from('admins')
-            .update({
-                is_online: false,
-                is_logged_in: false,
-                call_status: CALL_STATUS.offline,
-                peer_id: null,
-                last_seen: new Date().toISOString()
-            })
-            .eq('id', adminState.adminId);
-    } catch (err) {
-        console.error('Failed to clear admin session:', err);
-    }
-}
-
-// =========================================================
-// CALL DISPATCH: SUPABASE REALTIME BROADCAST
-// =========================================================
-async function subscribeToCallDispatches() {
-    if (!window.supabaseClient) return;
-    try {
-        if (adminState.dispatchChannel) {
-            try { await window.supabaseClient.removeChannel(adminState.dispatchChannel); } catch (e) { /* ignore */ }
-            adminState.dispatchChannel = null;
-        }
-
-        adminState.dispatchChannel = window.supabaseClient.channel(CALL_DISPATCH_CHANNEL, {
-            config: { broadcast: { self: true } }
-        });
-
-        adminState.dispatchChannel.on('broadcast', { event: 'call-offer' }, (payload) => {
-            sanitizeHandleCallOffer(payload);
-        });
-
-        adminState.dispatchChannel.on('broadcast', { event: 'call-answer' }, (payload) => {
-            sanitizeHandleCallAnswer(payload);
-        });
-
-        adminState.dispatchChannel.on('broadcast', { event: 'call-ice-candidate' }, (payload) => {
-            sanitizeHandleCallIceCandidate(payload);
-        });
-
-        adminState.dispatchChannel.on('broadcast', { event: 'call-accepted' }, (payload) => {
-            sanitizeHandleCallAcceptedBroadcast(payload);
-        });
-
-        adminState.dispatchChannel.on('broadcast', { event: 'call-ended' }, (payload) => {
-            sanitizeHandleCallEndedBroadcast(payload);
-        });
-
-        adminState.dispatchChannel.on('broadcast', { event: 'call-claim' }, (payload) => {
-            sanitizeHandleCallClaim(payload);
-        });
-
-        // Flutter callers create and update emergency_alerts rows directly.
-        // Database changes are the authoritative incoming-call transport; the
-        // broadcast handlers above remain for backward compatibility only.
-        adminState.dispatchChannel.on('postgres_changes', {
-            event: '*',
-            schema: 'public',
-            table: 'emergency_alerts'
-        }, payload => {
-            const record = payload.new || payload.old;
-            console.log('[Incoming Call] emergency_alerts realtime event:', payload.eventType, record?.id || null);
-            handleEmergencyAlertIncomingCall(record, {
-                source: 'realtime',
-                eventType: payload.eventType
-            });
-        });
-
-        adminState.dispatchChannel.on('broadcast', { event: 'call-reconnect' }, (payload) => {
-            console.log('[CallDispatch] Reconnect signal received');
-            scheduleDispatchReconnect('received broadcast');
-        });
-
-        adminState.dispatchReady = new Promise((resolve, reject) => {
-            const timeout = window.setTimeout(() => reject(new Error('Supabase Realtime subscription timed out')), 10000);
-            adminState.dispatchChannel.subscribe((status, err) => {
-                console.log('[CallDispatch] Subscription status:', status, err || '');
-                if (status === 'SUBSCRIBED') {
-                    window.clearTimeout(timeout);
-                    resolve();
-                } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-                    window.clearTimeout(timeout);
-                    scheduleDispatchReconnect(`subscription ${status}`);
-                    reject(err || new Error(`Supabase Realtime subscription ${status}`));
-                }
-            });
-        });
-        await adminState.dispatchReady;
-        console.log('[CallDispatch] Ready for incoming calls on channel:', CALL_DISPATCH_CHANNEL);
-    } catch (e) {
-        console.error('Failed to subscribe to call dispatches:', e);
-        adminState.dispatchChannel = null;
+        console.error('[CallStatus] Failed to update:', error);
     }
 }
 
@@ -1644,6 +1428,7 @@ async function startClaimedPeerJsCall(stream) {
     adminState.pendingIncomingUi = false;
 
     call.on('stream', (remoteStream) => {
+       
         console.log('[WebRTC] Remote stream received');
         clearMediaConnectionTimeout();
         adminState.remoteStream = remoteStream;
@@ -1711,12 +1496,11 @@ async function startCall() {
             show(dom.connectingState);
             hide(dom.activeState);
             setStatus('Calling...');
-        }
-
+ }
         startStatsPolling();
 
         console.log('[WebRTC] Call initiated:', callId);
-    } catch (err) {
+          } catch (err) {
         console.error('[WebRTC] Failed to start call:', err);
         if (adminState.localStream) {
             adminState.localStream.getTracks().forEach(track => track.stop());
@@ -1844,9 +1628,16 @@ async function acceptCall() {
     console.log('[Call] Current alert:', adminState.incomingAlert);
     console.log('[Call Debug] Answer state:', { state: adminState.callState, alertId: adminState.activeAlertId });
     if (!isDashboard()) return;
-    if (adminState.callState !== CALL_STATES.RINGING) return;
-    if (dom.answerCallButton?.disabled) return;
-    if (dom.answerCallButton) dom.answerCallButton.disabled = true;
+    const incomingPanelVisible = !dom.incomingState?.classList.contains('hidden');
+    const hasIncomingCall = Boolean(adminState.incomingCallId || adminState.activeAlertId || adminState.incomingAlert?.id);
+    if (adminState.callState !== CALL_STATES.RINGING) {
+        if (!incomingPanelVisible || !hasIncomingCall) return;
+        transitionTo(CALL_STATES.RINGING, 'Accept clicked while incoming panel was visible');
+    }
+    const answerButton = document.getElementById('answerCallButton');
+    dom.answerCallButton = answerButton;
+    if (answerButton?.disabled) return;
+    if (answerButton) answerButton.disabled = true;
     adminState.answerRequested = true;
     const callId = String(adminState.incomingCallId || adminState.activeAlertId || '');
     console.log('[Answer] Claiming call:', callId);
@@ -2079,7 +1870,7 @@ function cleanupCall({ finishAlert = false } = {}) {
             peerReady: adminState.peerReady && Boolean(adminState.peer?.open),
             answerEnabled: !dom.answerCallButton?.disabled
         });
-    });
+          });
 }
 
 // =========================================================
@@ -2535,7 +2326,7 @@ async function init() {
             adminState.adminId = fallbackAdminId;
             adminState.peerId = sessionId;
             adminState.peerReady = true;
-            persistPeerId(sessionId);
+            persistPeerId(adminState.peerId);
             console.warn('[AdminSession] Using database-ready fallback; Peer advertisement retry is required');
         }
     }
@@ -2556,4 +2347,253 @@ if (document.readyState === 'loading') {
     });
 } else {
     init().catch((err) => console.error('init failed:', err));
+}
+
+function isCallForCurrentAccount(record) {
+    const currentAccountId = String(adminState.adminId || sessionStorage.getItem('adminUserID') || '').trim();
+    const currentRole = String(sessionStorage.getItem('adminRole') || window.safezoneAssignedRole || '').trim().toLowerCase();
+    const recipient = getEmergencyAlertRecipient(record);
+    const recipientAccountId = recipient.accountId == null ? '' : String(recipient.accountId).trim();
+    const recipientRole = String(recipient.role || '').trim().toLowerCase();
+
+    if (recipientAccountId && (!currentAccountId || recipientAccountId !== currentAccountId)) return false;
+    if (recipientRole && currentRole) {
+        const roleAliasesMatch = recipientRole === currentRole
+            || (recipientRole === 'administrator' && currentRole === 'admin')
+            || (recipientRole === 'admin' && currentRole === 'administrator')
+            || (recipientRole === 'dispatch' && currentRole === 'dispatcher')
+            || (recipientRole === 'dispatcher' && currentRole === 'dispatch');
+        if (!roleAliasesMatch) return false;
+    }
+    if (recipient.peerId && adminState.peerId && String(recipient.peerId) !== String(adminState.peerId)) return false;
+    return true;
+}
+
+async function subscribeToCallDispatches() {
+    if (!window.supabaseClient) {
+        console.error('[Incoming Call] Supabase connection unavailable:', { code: 'NO_SUPABASE_CLIENT' });
+        return;
+    }
+    try {
+        if (adminState.dispatchChannel) {
+            try { await window.supabaseClient.removeChannel(adminState.dispatchChannel); } catch (_) { /* ignore */ }
+            adminState.dispatchChannel = null;
+        }
+
+        console.log('[Incoming Call] Starting Admin/Dispatcher monitoring:', {
+            accountId: adminState.adminId,
+            role: sessionStorage.getItem('adminRole') || window.safezoneAssignedRole || null
+        });
+
+        adminState.dispatchChannel = window.supabaseClient.channel(CALL_DISPATCH_CHANNEL, {
+            config: { broadcast: { self: true } }
+        });
+
+        adminState.dispatchChannel.on('broadcast', { event: 'call-offer' }, payload => sanitizeHandleCallOffer(payload));
+        adminState.dispatchChannel.on('broadcast', { event: 'call-answer' }, payload => sanitizeHandleCallAnswer(payload));
+        adminState.dispatchChannel.on('broadcast', { event: 'call-ice-candidate' }, payload => sanitizeHandleCallIceCandidate(payload));
+        adminState.dispatchChannel.on('broadcast', { event: 'call-accepted' }, payload => sanitizeHandleCallAcceptedBroadcast(payload));
+        adminState.dispatchChannel.on('broadcast', { event: 'call-ended' }, payload => sanitizeHandleCallEndedBroadcast(payload));
+        adminState.dispatchChannel.on('broadcast', { event: 'call-claim' }, payload => sanitizeHandleCallClaim(payload));
+
+        adminState.dispatchChannel.on('postgres_changes', {
+            event: '*', schema: 'public', table: 'emergency_alerts'
+        }, payload => {
+            const record = payload.new || payload.old;
+            const recipient = getEmergencyAlertRecipient(record);
+            console.log('[Incoming Call] emergency_alerts realtime event:', {
+                eventType: payload.eventType,
+                callId: record?.id || null,
+                callerAccountId: record?.caller_account_id ?? null,
+                callerDeviceId: getCallerDisplayId(record),
+                callerPeerId: record?.caller_peer_id || record?.peer_id || null,
+                recipientAccountId: recipient.accountId,
+                recipientRole: recipient.role,
+                status: getEmergencyCallStatus(record)
+            });
+            handleEmergencyAlertIncomingCall(record, { source: 'realtime', eventType: payload.eventType });
+        });
+
+        adminState.dispatchReady = new Promise((resolve, reject) => {
+            const timeout = window.setTimeout(() => reject(new Error('Supabase Realtime subscription timed out')), 10000);
+            adminState.dispatchChannel.subscribe((status, err) => {
+                console.log('[Incoming Call] Supabase subscription status:', {
+                    status,
+                    accountId: adminState.adminId,
+                    role: sessionStorage.getItem('adminRole') || window.safezoneAssignedRole || null,
+                    error: err ? {
+                        message: err.message || String(err),
+                        code: err.code || null,
+                        details: err.details || null,
+                        hint: err.hint || null
+                    } : null
+                });
+                if (status === 'SUBSCRIBED') {
+                    window.clearTimeout(timeout);
+                    console.log('[Incoming Call] Supabase connection/subscription active');
+                    resolve();
+                } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+                    window.clearTimeout(timeout);
+                    scheduleDispatchReconnect(`subscription ${status}`);
+                    reject(err || new Error(`Supabase Realtime subscription ${status}`));
+                }
+            });
+        });
+        await adminState.dispatchReady;
+        console.log('[Incoming Call] Monitoring started; waiting for app call requests');
+    } catch (error) {
+        console.error('[Incoming Call] Failed to subscribe:', {
+            message: error?.message || String(error),
+            code: error?.code || null,
+            details: error?.details || null,
+            hint: error?.hint || null,
+            error
+        });
+        adminState.dispatchChannel = null;
+    }
+}
+
+async function restoreGenuinelyActiveIncomingCall() {
+    if (!window.supabaseClient || adminState.callState !== CALL_STATES.IDLE) return;
+    console.log('[INCOMING CALL] Monitoring initialized');
+    const cutoff = new Date(Date.now() - INCOMING_CALL_MAX_AGE_MS).toISOString();
+    const { data, error } = await window.supabaseClient
+        .from('emergency_alerts')
+        .select('*')
+        .is('answered_by_admin_id', null)
+        .is('accepted_at', null)
+        .gte('created_at', cutoff)
+        .order('created_at', { ascending: false })
+        .limit(20);
+
+    if (error) {
+        console.error('[INCOMING CALL] Database query failed:', {
+            code: error.code || null,
+            message: error.message || String(error),
+            details: error.details || null,
+            hint: error.hint || null
+        });
+        return;
+    }
+
+    console.log('[INCOMING CALL] Database query successful');
+    console.log('[INCOMING CALL] Records retrieved:', (data || []).length);
+
+    const matching = (data || []).filter(row => {
+        const status = getEmergencyCallStatus(row);
+        const id = String(row?.id || '');
+        return RINGING_ALERT_STATUSES.has(status)
+            && id
+            && !adminState.claimedAlertIds.has(id)
+            && !adminState.declinedAlertIds.has(id)
+            && isCallForCurrentAccount(row);
+    });
+
+    if (!matching.length) {
+        console.log('[INCOMING CALL] Supabase polling active; no matching call found', {
+            accountId: adminState.adminId,
+            role: sessionStorage.getItem('adminRole') || window.safezoneAssignedRole || null
+        });
+        return;
+    }
+
+    const call = matching[0];
+    const recipient = getEmergencyAlertRecipient(call);
+    console.log('[INCOMING CALL] Matching call detected:', {
+        callId: call.id,
+        status: getEmergencyCallStatus(call),
+        callerAccountId: call.caller_account_id ?? null,
+        callerDeviceId: getCallerDisplayId(call),
+        callerPeerId: call.caller_peer_id || call.peer_id || null,
+        recipientId: recipient.accountId,
+        recipientRole: recipient.role
+    });
+    console.log('[INCOMING CALL] Recipient ID matched:', {
+        recipientId: recipient.accountId,
+        currentAccountId: adminState.adminId,
+        role: sessionStorage.getItem('adminRole') || window.safezoneAssignedRole || null
+    });
+    handleEmergencyAlertIncomingCall(call, { source: 'database-restore', eventType: 'INSERT' });
+}
+
+async function pollForIncomingEmergencyCalls() {
+    if (!window.supabaseClient || adminState.dispatchPollInFlight || adminState.isDestroyed) return;
+    if (isOnCall() || adminState.callState === CALL_STATES.CONNECTING) return;
+
+    adminState.dispatchPollInFlight = true;
+    try {
+        const cutoff = new Date(Date.now() - INCOMING_CALL_MAX_AGE_MS).toISOString();
+        const { data, error } = await window.supabaseClient
+            .from('emergency_alerts')
+            .select('*')
+            .gte('created_at', cutoff)
+            .order('created_at', { ascending: false })
+            .limit(20);
+
+        if (error) {
+            console.error('[INCOMING CALL] Database query failed:', {
+                code: error.code || null,
+                message: error.message || String(error),
+                details: error.details || null,
+                hint: error.hint || null
+            });
+            return;
+        }
+
+        console.log('[INCOMING CALL] Database query successful');
+        console.log('[INCOMING CALL] Records retrieved:', (data || []).length);
+
+        const matching = (data || []).filter(row => {
+            const status = getEmergencyCallStatus(row);
+            const id = String(row?.id || '');
+            return RINGING_ALERT_STATUSES.has(status)
+                && id
+                && !adminState.claimedAlertIds.has(id)
+                && !adminState.declinedAlertIds.has(id)
+                && isCallForCurrentAccount(row);
+        });
+
+        console.log('[INCOMING CALL] Supabase polling active', {
+            accountId: adminState.adminId,
+            role: sessionStorage.getItem('adminRole') || window.safezoneAssignedRole || null,
+            matchingCalls: matching.length
+        });
+
+        if (!matching.length) return;
+
+        const call = matching[0];
+        const recipient = getEmergencyAlertRecipient(call);
+        console.log('[INCOMING CALL] Matching call detected:', {
+            callId: call.id,
+            status: getEmergencyCallStatus(call),
+            callerAccountId: call.caller_account_id ?? null,
+            callerDeviceId: getCallerDisplayId(call),
+            callerPeerId: call.caller_peer_id || call.peer_id || null,
+            recipientId: recipient.accountId,
+            recipientRole: recipient.role
+        });
+        console.log('[INCOMING CALL] Recipient ID matched:', {
+            recipientId: recipient.accountId,
+            currentAccountId: adminState.adminId,
+            role: sessionStorage.getItem('adminRole') || window.safezoneAssignedRole || null
+        });
+        handleEmergencyAlertIncomingCall(call, { source: 'database-poll', eventType: 'INSERT' });
+    } catch (error) {
+        console.error('[INCOMING CALL] Database query failed:', {
+            code: error?.code || null,
+            message: error?.message || String(error),
+            details: error?.details || null,
+            hint: error?.hint || null
+        });
+    } finally {
+        adminState.dispatchPollInFlight = false;
+    }
+}
+
+function startIncomingCallPolling() {
+    if (adminState.dispatchPollTimer) return;
+    console.log('[INCOMING CALL] Monitoring initialized');
+    console.log('[INCOMING CALL] Supabase polling active');
+    pollForIncomingEmergencyCalls();
+    adminState.dispatchPollTimer = window.setInterval(pollForIncomingEmergencyCalls, 1000);
 }

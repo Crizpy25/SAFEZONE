@@ -102,6 +102,10 @@
         if (!owner || owner !== session || !remote || owner.watchedPeers.has(remote.id)) return;
         owner.watchedPeers.add(remote.id);
         console.log('[Metered] Remote peer joined:', remote.id);
+        const existingStream = remote.stream || remote.remoteStream || remote.streams?.[0] || null;
+        if (existingStream?.getAudioTracks?.().length) {
+            attachRemoteAudio(existingStream, remote.id, owner);
+        }
         remote.on('stream-added', ({ stream }) => {
             if (owner !== session || !stream) return;
             const audioTracks = stream.getAudioTracks?.() || [];
@@ -123,6 +127,7 @@
     async function joinCall(options = {}) {
         const alertId = String(options.alertId ?? '').trim();
         if (!alertId) throw new Error('alertId is required');
+        console.log('[CALL DEBUG] Metered call join started', { alertId, role: options.role || 'participant' });
         if (session) await endCall('replaced-by-new-call');
 
         await ensureMeteredSdkLoaded();
@@ -144,13 +149,16 @@
 
         try {
             console.log('[Metered] Room:', roomId);
+            console.log('[CALL DEBUG] Requesting microphone permission', { alertId });
             const localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+            console.log('[CALL DEBUG] Microphone permission granted', { alertId, audioTracks: localStream.getAudioTracks().length });
             if (owner !== session) {
                 localStream.getTracks().forEach(track => track.stop());
                 throw new Error('Call ended while microphone permission was pending');
             }
             owner.localStream = localStream;
             peer.addStream(localStream, { role: options.role || 'participant', alertId });
+            console.log('[CALL DEBUG] Local media stream initialized', { alertId });
             peer.on('peer-joined', ({ peer: remote }) => watchRemote(remote, owner));
             peer.on('peer-left', ({ peer: remote }) => {
                 if (owner === session && owner.watchedPeers.has(remote.id)) handleRemoteEnded('peer-left', owner);
@@ -164,11 +172,13 @@
                 if (owner === session && owner.state !== 'ending') emit('error', { error: err, reason: 'sdk-error' }, owner);
             });
             owner.state = 'joining';
+            console.log('[CALL DEBUG] Peer connection/signaling initialized', { alertId, roomId });
             console.log('[Metered] Joining room');
             await peer.join(roomId);
             peer.remotePeers.forEach(remote => watchRemote(remote, owner));
             if (owner !== session) throw new Error('Call ended while joining the Metered room');
             owner.state = 'waiting-for-remote';
+            console.log('[CALL DEBUG] Outgoing call request is waiting for recipient', { alertId, roomId });
             console.log('[Metered] Waiting for remote peer');
             owner.remoteTimer = window.setTimeout(() => {
                 if (owner === session && owner.state !== 'connected') {
