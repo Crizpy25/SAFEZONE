@@ -1023,14 +1023,14 @@ function normalizeNotificationStatus(status) {
     const value = String(status || '').toLowerCase().trim();
     if (value === 'en_route' || value === 'en route' || value === 'en-route' || value === 'assigned') return 'RESPONDING';
     if (value.includes('respond')) return 'RESPONDING';
-    if (value.includes('resolve') || value === 'completed') return 'RESOLVED';
+    if (value.includes('settle') || value.includes('resolve') || value === 'completed') return 'SETTLED';
     if (value.includes('cancel')) return 'CANCELLED';
     return 'ACTIVE';
 }
 
 function isTerminalIncidentStatus(status) {
     const value = String(status || '').toLowerCase().trim();
-    return ['resolved', 'completed', 'cancelled', 'canceled'].includes(value);
+    return ['settled', 'resolved', 'completed', 'cancelled', 'canceled'].includes(value);
 }
 
 // Marker colors use the raw database workflow status. Legacy assigned/en_route
@@ -1045,7 +1045,7 @@ function getIncidentMarkerStatus(status) {
 function getNotificationStatusPriority(status) {
     const normalized = normalizeNotificationStatus(status);
     if (normalized === 'ACTIVE' || normalized === 'RESPONDING' || normalized === 'ASSIGNED') return 0;
-    if (normalized === 'RESOLVED') return 1;
+    if (normalized === 'SETTLED') return 1;
     if (normalized === 'CANCELLED') return 2;
     return 0;
 }
@@ -1070,7 +1070,7 @@ function getHandledBySectionHtml(report) {
         `;
     }
 
-    if (report.status === 'resolved' || report.status === 'cancelled') {
+    if (['settled', 'resolved', 'cancelled'].includes(String(report.status || '').toLowerCase().trim())) {
         return '';
     }
 
@@ -1098,7 +1098,7 @@ function openMapReportDetails(report) {
     const timestamp = formatNotificationTimestamp(report);
     const lat = Number(report.latitude || report.lat);
     const lng = Number(report.longitude || report?.long || report?.longtitude);
-    const isTerminal = status === 'RESOLVED' || status === 'CANCELLED';
+    const isTerminal = status === 'SETTLED' || status === 'CANCELLED';
 
     if (!isTerminal && Number.isFinite(lat) && Number.isFinite(lng) && map) {
         map.flyTo([lat, lng], 15, { animate: true });
@@ -1182,7 +1182,7 @@ function openNotificationDetailsModal(report) {
     const description = String(report.description || 'No description provided');
     const location = getNotificationReadableLocation(report);
     const timestamp = formatNotificationTimestamp(report);
-    const resolvedAt = status === 'RESOLVED' ? formatResolvedAt(report.resolved_at) : '';
+    const settledAt = status === 'SETTLED' ? formatSettledAt(report.resolved_at) : '';
 
     const modal = document.getElementById('notificationDetailsModal');
     const content = document.getElementById('notificationDetailsContent');
@@ -1246,10 +1246,10 @@ function openNotificationDetailsModal(report) {
                 <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Status</dt>
                 <dd class="mt-1 break-words text-sm text-slate-800"><span class="rounded-full px-2 py-0.5 text-xs font-semibold ${getNotificationBadgeClass(status)}">${escapeMapHtml(status)}</span></dd>
             </div>
-            ${status === 'RESOLVED' ? `
+            ${status === 'SETTLED' ? `
                 <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                    <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Resolved At</dt>
-                    <dd class="mt-1 break-words text-sm font-semibold text-slate-800">${escapeMapHtml(resolvedAt)}</dd>
+                    <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Settled At</dt>
+                    <dd class="mt-1 break-words text-sm font-semibold text-slate-800">${escapeMapHtml(settledAt)}</dd>
                 </div>
             ` : ''}
             <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
@@ -1291,7 +1291,7 @@ function getNotificationIcon(category) {
 }
 
 function getNotificationBadgeClass(status) {
-    if (status === 'RESOLVED') return 'bg-emerald-100 text-emerald-700';
+    if (status === 'SETTLED') return 'bg-emerald-100 text-emerald-700';
     if (status === 'RESPONDING' || status === 'EN ROUTE') return 'bg-amber-100 text-amber-700';
     if (status === 'CANCELLED') return 'bg-rose-100 text-rose-700';
     if (status === 'ASSIGNED') return 'bg-indigo-100 text-indigo-700';
@@ -1344,7 +1344,7 @@ function formatNotificationTimestamp(report) {
     return `${dateLabel} ${timeLabel}`;
 }
 
-function formatResolvedAt(value) {
+function formatSettledAt(value) {
     const date = parseReportTimestamp(value);
     if (Number.isNaN(date.getTime())) return 'Not available';
 
@@ -1370,7 +1370,7 @@ function updateNotificationToggle() {
     if (!toggle && !countEl) return;
 
     const activeCount = Array.isArray(window.allIncidents)
-        ? window.allIncidents.filter(report => !['RESOLVED', 'CANCELLED'].includes(normalizeNotificationStatus(report?.status))).length
+        ? window.allIncidents.filter(report => !['SETTLED', 'CANCELLED'].includes(normalizeNotificationStatus(report?.status))).length
         : 0;
     if (countEl) countEl.textContent = String(activeCount);
     if (toggle) {
@@ -1466,7 +1466,7 @@ function renderNotificationPanel() {
 
 function focusReportOnMap(id, report) {
     const status = normalizeNotificationStatus(report?.status);
-    if (status === 'RESOLVED' || status === 'CANCELLED') return false;
+    if (status === 'SETTLED' || status === 'CANCELLED') return false;
 
     if (!map) return false;
 
@@ -1561,7 +1561,7 @@ async function loadReports() {
 
 function getHandlingStatus(report) {
     const status = normalizeNotificationStatus(report.status);
-    if (status === 'RESOLVED') return 'RESOLVED';
+    if (status === 'SETTLED') return 'SETTLED';
     if (status === 'CANCELLED') return 'CANCELLED';
     if (status === 'RESPONDING') return 'RESPONDING';
     if (report.handled_by) return 'ASSIGNED';
@@ -1583,7 +1583,7 @@ function getHandledByHtml(report, id) {
         `;
     }
 
-    if (report.status === 'resolved' || report.status === 'cancelled') {
+    if (['settled', 'resolved', 'cancelled'].includes(String(report.status || '').toLowerCase().trim())) {
         return '';
     }
 
@@ -1609,7 +1609,8 @@ function getPopupReportStatus(status) {
     const labels = {
         active: 'Active',
         responding: 'Responding',
-        resolved: 'Resolved',
+        settled: 'Settled',
+        resolved: 'Settled',
         cancelled: 'Cancelled',
         canceled: 'Canceled',
         assigned: 'Assigned',
@@ -1623,7 +1624,7 @@ function getPopupReportStatus(status) {
     const styles = {
         ACTIVE: 'background:#e0f2fe;color:#0369a1;',
         RESPONDING: 'background:#fef3c7;color:#b45309;',
-        RESOLVED: 'background:#d1fae5;color:#047857;',
+        SETTLED: 'background:#d1fae5;color:#047857;',
         CANCELLED: 'background:#e2e8f0;color:#475569;',
         ASSIGNED: 'background:#e0e7ff;color:#4338ca;',
         'EN ROUTE': 'background:#fef3c7;color:#b45309;'
@@ -1898,7 +1899,7 @@ async function markAsCancelled(incidentId) {
 
 function getReportWorkflowAction(report) {
     const status = String(report?.status || '').toLowerCase().trim();
-    if (['resolved', 'completed', 'cancelled', 'canceled'].includes(status)) return null;
+    if (['settled', 'resolved', 'completed', 'cancelled', 'canceled'].includes(status)) return null;
     if (['responding', 'in_progress', 'in progress', 'assigned', 'en_route', 'en route', 'en-route'].includes(status)) {
         return { label: 'Confirmed', nextStatus: null, disabled: true };
     }
@@ -1981,7 +1982,7 @@ async function advanceReportWorkflow(incidentId) {
         renderNotificationPanel();
         updateActiveCounters();
 
-        if (popupWasOpen && !['resolved', 'completed', 'cancelled', 'canceled'].includes(String(updatedReport.status || '').toLowerCase().trim())) {
+        if (popupWasOpen && !['settled', 'resolved', 'completed', 'cancelled', 'canceled'].includes(String(updatedReport.status || '').toLowerCase().trim())) {
             const updatedMarker = window.incidentLayer?.getLayers?.().find(marker => String(marker?.incidentId || '') === id);
             if (updatedMarker) {
                 updatedMarker._popupPinned = true;
@@ -2219,7 +2220,7 @@ function handleNotificationClick(event, reportId) {
     if (!report) return false;
 
     const status = normalizeNotificationStatus(report.status);
-    if (status === 'RESOLVED' || status === 'CANCELLED') {
+    if (status === 'SETTLED' || status === 'CANCELLED') {
         openNotificationDetailsModal(report);
         return true;
     }
@@ -2261,7 +2262,7 @@ function getNotificationMapOffset(mapContainer) {
 
 function panToNotificationReport(report, retryCount = 0) {
     const status = normalizeNotificationStatus(report?.status);
-    if (status === 'RESOLVED' || status === 'CANCELLED') return false;
+    if (status === 'SETTLED' || status === 'CANCELLED') return false;
 
     const lat = Number(report?.latitude ?? report?.lat);
     const lng = Number(report?.longitude ?? report?.long ?? report?.longtitude);

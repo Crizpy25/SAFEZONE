@@ -3,6 +3,8 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { errorJson, json, optionsResponse } from '../_shared/cors.ts';
 import { getServiceClient } from '../_shared/supabase.ts';
 
+const WEBSITE_LOGIN_ROLES = ['admin', 'dispatcher'] as const;
+
 function text(value: unknown, max = 255) {
     return String(value ?? '').trim().slice(0, max);
 }
@@ -24,8 +26,8 @@ async function login(request: Request) {
     const username = text(payload.username, 80);
     const password = String(payload.password || '');
     const requestedRole = text(payload.role, 30).toLowerCase();
-    if (!username || !password || !['admin', 'dispatcher'].includes(requestedRole)) {
-        return errorJson('Username, password, and a valid role are required.', 400, request);
+    if (!username || !password || !WEBSITE_LOGIN_ROLES.includes(requestedRole as typeof WEBSITE_LOGIN_ROLES[number])) {
+        return errorJson('Website login is available only for Admin and Dispatcher accounts.', 400, request);
     }
 
     const client = await getServiceClient();
@@ -38,6 +40,9 @@ async function login(request: Request) {
     if (!account) return errorJson('Invalid username or password.', 401, request);
 
     const assignedRole = String(account.role || '').toLowerCase();
+    if (!WEBSITE_LOGIN_ROLES.includes(assignedRole as typeof WEBSITE_LOGIN_ROLES[number])) {
+        return errorJson('Responder accounts must sign in through the SAFEZONE mobile app.', 403, request);
+    }
     if (assignedRole !== requestedRole) return errorJson(`Role mismatch: this account is assigned to ${assignedRole || 'no valid role'}.`, 403, request);
     if (account.is_active === false) return errorJson('This account is inactive. Contact an administrator.', 403, request);
     if ((account.is_online === true || account.is_logged_in === true) && !staleSession(account.last_seen || account.last_login)) {

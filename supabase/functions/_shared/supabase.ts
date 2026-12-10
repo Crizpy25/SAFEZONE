@@ -57,7 +57,7 @@ export async function requireActor(request: Request) {
         admin = emailAdmin;
     }
     const role = String(admin?.role || '').toLowerCase();
-    if (!admin || !['admin', 'dispatcher'].includes(role)) {
+    if (!admin || !['admin', 'dispatcher', 'responder'].includes(role)) {
         return { response: errorJson('Authorized staff access required.', 403, request) };
     }
 

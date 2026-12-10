@@ -1,6 +1,8 @@
 const SUPABASE_URL = 'https://zjedyulcrxcttbukbynh.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_O4_Gy_uk6L50ARMA8QnP1g_QEAS2lJJ';
 const SAFEZONE_TIME_ZONE = 'Asia/Manila';
+const SAFEZONE_ACCOUNT_ROLES = Object.freeze(['admin', 'dispatcher', 'responder']);
+const SAFEZONE_WEBSITE_LOGIN_ROLES = Object.freeze(['admin', 'dispatcher']);
 
 window.SAFEZONE_TIME_ZONE = SAFEZONE_TIME_ZONE;
 
@@ -19,6 +21,19 @@ function getCurrentUser() {
 
 function getCurrentUserID() {
     return sessionStorage.getItem('adminUserID');
+}
+
+function isSupportedAccountRole(role) {
+    return SAFEZONE_ACCOUNT_ROLES.includes(String(role || '').trim().toLowerCase());
+}
+
+function isWebsiteLoginRole(role) {
+    return SAFEZONE_WEBSITE_LOGIN_ROLES.includes(String(role || '').trim().toLowerCase());
+}
+
+function accountRoleLabel(role) {
+    const normalized = String(role || '').trim().toLowerCase();
+    return normalized ? normalized.charAt(0).toUpperCase() + normalized.slice(1) : 'Unknown';
 }
 
 function isLoginSessionStale(lastSeenValue, staleAfterMs = 24 * 60 * 60 * 1000) {
@@ -324,9 +339,9 @@ async function handleLogin(event) {
         if (passwordInput) passwordInput.value = '';
     };
 
-    if (!requestedRole) {
+    if (!isWebsiteLoginRole(requestedRole)) {
         setLoginRoleError('Select Admin or Dispatcher before signing in.');
-        showLoginError('Select a login role before continuing.');
+        showLoginError('Responders must sign in through the SAFEZONE mobile app.');
         return;
     }
     setLoginRoleError();
@@ -397,13 +412,17 @@ async function handleLogin(event) {
         }
 
         const assignedRole = String(admin.role || '').trim().toLowerCase();
-        if (!['admin', 'dispatcher'].includes(assignedRole)) {
+        if (!isSupportedAccountRole(assignedRole)) {
             showLoginError('This account has no valid assigned role. Contact an administrator.');
             return;
         }
+        if (!isWebsiteLoginRole(assignedRole)) {
+            showLoginError('Responder accounts must sign in through the SAFEZONE mobile app.');
+            return;
+        }
         if (assignedRole !== requestedRole) {
-            const selectedLabel = requestedRole === 'admin' ? 'Admin' : 'Dispatcher';
-            const assignedLabel = assignedRole === 'admin' ? 'Admin' : 'Dispatcher';
+            const selectedLabel = accountRoleLabel(requestedRole);
+            const assignedLabel = accountRoleLabel(assignedRole);
             showLoginError(`Role mismatch: this account is assigned to ${assignedLabel}, not ${selectedLabel}.`);
             return;
         }
@@ -535,7 +554,7 @@ async function verifyStoredRole() {
 
     const userID = getCurrentUserID();
     const storedRole = String(sessionStorage.getItem('adminRole') || '').toLowerCase();
-    if (!userID || !['admin', 'dispatcher'].includes(storedRole)) {
+    if (!userID || !isWebsiteLoginRole(storedRole)) {
         clearLocalAuthState();
         window.location.href = 'login.html';
         return false;

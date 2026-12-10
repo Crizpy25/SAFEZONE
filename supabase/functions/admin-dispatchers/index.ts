@@ -2,8 +2,15 @@ import bcrypt from 'https://esm.sh/bcryptjs@2.4.3';
 import { errorJson, json, optionsResponse } from '../_shared/cors.ts';
 import { requireAdmin } from '../_shared/supabase.ts';
 
+const MANAGED_ACCOUNT_ROLES = ['dispatcher', 'responder'] as const;
+
 function text(value: unknown, max = 255) {
     return String(value ?? '').trim().slice(0, max);
+}
+
+function managedRole(value: unknown) {
+    const role = text(value, 30).toLowerCase();
+    return MANAGED_ACCOUNT_ROLES.includes(role as typeof MANAGED_ACCOUNT_ROLES[number]) ? role : null;
 }
 
 function safeAccount(account: Record<string, unknown>) {
@@ -51,13 +58,14 @@ async function ensureUnique(client: any, field: 'username' | 'email', value: str
     return Boolean(data);
 }
 
-async function createDispatcher(request: Request, access: any, payload: Record<string, unknown>) {
+async function createManagedAccount(request: Request, access: any, payload: Record<string, unknown>) {
     const fullname = text(payload.fullname, 150);
     const email = text(payload.email, 255).toLowerCase();
     const username = text(payload.username, 80);
     const password = String(payload.password || '');
+    const role = managedRole(payload.role);
 
-    if (!fullname || !email || !username || !password) return errorJson('Full name, email, username, and password are required.', 400, request);
+    if (!fullname || !email || !username || !password || !role) return errorJson('Full name, email, username, password, and a valid role are required.', 400, request);
     if (!/^\S+@\S+\.\S+$/.test(email)) return errorJson('Enter a valid email address.', 400, request);
     if (password.length < 6) return errorJson('Password must be at least 6 characters.', 400, request);
     if (password !== String(payload.confirmPassword || '')) return errorJson('Passwords do not match.', 400, request);
@@ -69,7 +77,7 @@ async function createDispatcher(request: Request, access: any, payload: Record<s
         email,
         password,
         email_confirm: true,
-        user_metadata: { fullname, username, role: 'dispatcher' }
+        user_metadata: { fullname, username, role }
     });
     if (authError || !authData?.user) {
         return errorJson(authError?.message || 'Unable to create the authentication account.', 400, request);
@@ -84,7 +92,7 @@ async function createDispatcher(request: Request, access: any, payload: Record<s
             username,
             password: passwordHash,
             auth_user_id: authData.user.id,
-            role: 'dispatcher',
+            role,
             is_active: true,
             is_online: false,
             is_logged_in: false,
@@ -98,31 +106,32 @@ async function createDispatcher(request: Request, access: any, payload: Record<s
 
     if (accountError || !account) {
         await access.client.auth.admin.deleteUser(authData.user.id);
-        return errorJson(accountError?.message || 'Unable to save the dispatcher account.', 500, request);
+        return errorJson(accountError?.message || 'Unable to save the account.', 500, request);
     }
 
-    await logAccountActivity(access, 'created', `Created dispatcher account ${username}.`, account.id, null, { fullname, email, username, role: 'dispatcher', is_active: true });
+    await logAccountActivity(access, 'created', `Created ${role} account ${username}.`, account.id, null, { fullname, email, username, role, is_active: true });
     return json({ account: safeAccount(account) }, 201, request);
 }
 
-async function updateDispatcher(request: Request, access: any, payload: Record<string, unknown>) {
+async function updateManagedAccount(request: Request, access: any, payload: Record<string, unknown>) {
     const id = Number(payload.id);
-    if (!Number.isInteger(id)) return errorJson('A valid dispatcher account ID is required.', 400, request);
+    if (!Number.isInteger(id)) return errorJson('A valid account ID is required.', 400, request);
 
     const { data: existing, error: existingError } = await access.client
         .from('admins')
         .select('id, fullname, email, username, role, is_active, auth_user_id, is_online, is_logged_in, call_status')
         .eq('id', id)
         .maybeSingle();
-    if (existingError) return errorJson('Unable to load the dispatcher account.', 500, request);
-    if (!existing || String(existing.role || '').toLowerCase() !== 'dispatcher') return errorJson('Only dispatcher accounts can be managed here.', 404, request);
+    if (existingError) return errorJson('Unable to load the staff account.', 500, request);
+    if (!existing || !managedRole(existing.role)) return errorJson('Only Dispatcher and Responder accounts can be managed here.', 404, request);
 
     const fullname = text(payload.fullname, 150);
     const email = text(payload.email, 255).toLowerCase();
     const username = text(payload.username, 80);
+    const role = managedRole(payload.role || existing.role);
     const isActive = Boolean(payload.is_active);
     const password = String(payload.password || '');
-    if (!fullname || !email || !username) return errorJson('Full name, email, and username are required.', 400, request);
+    if (!fullname || !email || !username || !role) return errorJson('Full name, email, username, and a valid role are required.', 400, request);
     if (!/^\S+@\S+\.\S+$/.test(email)) return errorJson('Enter a valid email address.', 400, request);
     if (password && password.length < 6) return errorJson('Password must be at least 6 characters.', 400, request);
     if (password && password !== String(payload.confirmPassword || '')) return errorJson('Passwords do not match.', 400, request);
@@ -131,7 +140,7 @@ async function updateDispatcher(request: Request, access: any, payload: Record<s
     }
 
     if (existing.auth_user_id) {
-        const authUpdate: Record<string, unknown> = { email, email_confirm: true, user_metadata: { fullname, username, role: 'dispatcher' } };
+        const authUpdate: Record<string, unknown> = { email, email_confirm: true, user_metadata: { fullname, username, role } };
         if (password) authUpdate.password = password;
         const { error: authError } = await access.client.auth.admin.updateUserById(existing.auth_user_id, authUpdate);
         if (authError) return errorJson(authError.message || 'Unable to update the authentication account.', 400, request);
@@ -141,7 +150,7 @@ async function updateDispatcher(request: Request, access: any, payload: Record<s
         fullname,
         email,
         username,
-        role: 'dispatcher',
+        role,
         is_active: isActive,
         ...(isActive ? {} : { is_online: false, is_logged_in: false, call_status: 'offline', peer_id: null })
     };
@@ -153,9 +162,12 @@ async function updateDispatcher(request: Request, access: any, payload: Record<s
         .eq('id', id)
         .select('id, fullname, email, username, role, is_active, is_online, is_logged_in, call_status, auth_user_id, created_at, last_login, last_seen')
         .maybeSingle();
-    if (updateError || !account) return errorJson(updateError?.message || 'Unable to update the dispatcher account.', 500, request);
+    if (updateError || !account) return errorJson(updateError?.message || 'Unable to update the account.', 500, request);
+    if (String(account.role || '').trim().toLowerCase() !== role) {
+        return errorJson('The selected role was not persisted to the account record.', 500, request);
+    }
 
-    await logAccountActivity(access, 'updated', `Updated dispatcher account ${username}.`, id, { fullname: existing.fullname, email: existing.email, username: existing.username, is_active: existing.is_active }, { fullname, email, username, role: 'dispatcher', is_active: isActive, password_reset: Boolean(password) });
+    await logAccountActivity(access, 'updated', `Updated ${role} account ${username}.`, id, { fullname: existing.fullname, email: existing.email, username: existing.username, role: existing.role, is_active: existing.is_active }, { fullname, email, username, role, is_active: isActive, password_reset: Boolean(password) });
     return json({ account: safeAccount(account) }, 200, request);
 }
 
@@ -169,19 +181,19 @@ Deno.serve(async (request) => {
             const { data, error } = await access.client
                 .from('admins')
                 .select('id, fullname, email, username, role, is_active, is_online, is_logged_in, call_status, auth_user_id, created_at, last_login, last_seen')
-                .eq('role', 'dispatcher')
+                .in('role', [...MANAGED_ACCOUNT_ROLES])
                 .order('fullname', { ascending: true });
-            if (error) return errorJson('Unable to load dispatcher accounts.', 500, request);
+            if (error) return errorJson('Unable to load staff accounts.', 500, request);
             return json({ accounts: (data || []).map(safeAccount) }, 200, request);
         }
 
         if (request.method !== 'POST') return errorJson('Method not allowed.', 405, request);
         const payload = await request.json();
-        if (payload.action === 'create') return await createDispatcher(request, access, payload);
-        if (payload.action === 'update') return await updateDispatcher(request, access, payload);
+        if (payload.action === 'create') return await createManagedAccount(request, access, payload);
+        if (payload.action === 'update') return await updateManagedAccount(request, access, payload);
         return errorJson('Unsupported account action.', 400, request);
     } catch (error) {
         console.error('[admin-dispatchers] unhandled error:', error);
-        return errorJson('Unable to process dispatcher account request.', 500, request);
+        return errorJson('Unable to process staff account request.', 500, request);
     }
 });

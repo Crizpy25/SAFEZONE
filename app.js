@@ -26,7 +26,7 @@ window.openLightbox = function(url) {
         }
 
         function isDispatcherMode() {
-            return String(window.safezoneAssignedRole || sessionStorage.getItem('adminRole') || '').toLowerCase() === 'dispatcher';
+            return ['dispatcher', 'responder'].includes(String(window.safezoneAssignedRole || sessionStorage.getItem('adminRole') || '').toLowerCase());
         }
 
         function applyActivityLogNavigation() {
@@ -788,14 +788,14 @@ window.openLightbox = function(url) {
                 const status = normalizeReportStatus(record.status);
                 result[status] = (result[status] || 0) + 1;
                 return result;
-            }, { ACTIVE: 0, RESPONDING: 0, RESOLVED: 0, CANCELLED: 0 });
+            }, { ACTIVE: 0, RESPONDING: 0, SETTLED: 0, CANCELLED: 0 });
             const selectedStatus = getAnalyticsStatusFilter();
             document.getElementById('analyticsSummary').textContent = selectedStatus === 'all'
                 ? `${rangeTotal.toLocaleString()} reports · selected period`
                 : `${total.toLocaleString()} ${selectedStatus} reports · selected period`;
 
             const resolutionDates = rangeRecords
-                .filter(record => normalizeReportStatus(record.status) === 'RESOLVED' && record.resolved_at)
+                .filter(record => normalizeReportStatus(record.status) === 'SETTLED' && record.resolved_at)
                 .map(record => ({
                     created: getReportDate(record),
                     resolved: parseReportTimestamp(record.resolved_at)
@@ -810,8 +810,8 @@ window.openLightbox = function(url) {
             const kpis = [
                 ['Total Reports', rangeTotal, `${rangeTotal ? 100 : 0}%`, 'bg-blue-50 text-blue-700'],
                 ['Active', statusCounts.ACTIVE, `${rangeTotal ? Math.round(statusCounts.ACTIVE / rangeTotal * 100) : 0}%`, 'bg-sky-50 text-sky-700'],
-                ['Resolved', statusCounts.RESOLVED, `${rangeTotal ? Math.round(statusCounts.RESOLVED / rangeTotal * 100) : 0}%`, 'bg-emerald-50 text-emerald-700'],
-                ['Avg. Response', responseLabel, resolutionDates.length ? 'Resolved records' : 'No timing data', 'bg-amber-50 text-amber-700']
+                ['Settled', statusCounts.SETTLED, `${rangeTotal ? Math.round(statusCounts.SETTLED / rangeTotal * 100) : 0}%`, 'bg-emerald-50 text-emerald-700'],
+                ['Avg. Response', responseLabel, resolutionDates.length ? 'Settled records' : 'No timing data', 'bg-amber-50 text-amber-700']
             ];
             document.getElementById('analyticsKpis').innerHTML = kpis.map(([label, value, note, color]) => `
                 <article class="flex min-h-24 items-center justify-between rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -1281,18 +1281,18 @@ window.openLightbox = function(url) {
             if (!body) return;
             dispatcherAccountState.records = Array.isArray(records) ? records : [];
             if (!dispatcherAccountState.records.length) {
-                body.innerHTML = '<tr><td colspan="5" class="px-4 py-12 text-center text-sm text-slate-400">No dispatcher accounts found.</td></tr>';
-                if (status) status.textContent = '0 dispatcher accounts';
+                body.innerHTML = '<tr><td colspan="5" class="px-4 py-12 text-center text-sm text-slate-400">No staff accounts found.</td></tr>';
+                if (status) status.textContent = '0 staff accounts';
                 return;
             }
             body.innerHTML = dispatcherAccountState.records.map((account, index) => `<tr class="align-top transition hover:bg-slate-50">
                 <td class="px-4 py-4 text-sm font-semibold text-slate-800">${escapeHtml(account.fullname || '—')}</td>
                 <td class="px-4 py-4"><p class="text-sm font-semibold text-slate-700">${escapeHtml(account.username || '—')}</p><p class="mt-1 text-xs text-slate-500">${escapeHtml(account.email || '—')}</p></td>
-                <td class="px-4 py-4">${activityLogBadge('Dispatcher', 'amber')}</td>
+                <td class="px-4 py-4">${activityLogBadge(activityLogRoleLabel(account.role), activityLogRoleTone(account.role))}</td>
                 <td class="px-4 py-4">${dispatcherAccountStatusBadge(account.is_active !== false)}</td>
                 <td class="px-4 py-4 text-right"><button type="button" data-dispatcher-edit-index="${index}" class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-blue-700 transition hover:border-blue-300 hover:bg-blue-50">Edit</button></td>
             </tr>`).join('');
-            if (status) status.textContent = `${dispatcherAccountState.records.length} dispatcher account${dispatcherAccountState.records.length === 1 ? '' : 's'}`;
+            if (status) status.textContent = `${dispatcherAccountState.records.length} staff account${dispatcherAccountState.records.length === 1 ? '' : 's'}`;
         }
 
         async function loadDispatcherAccounts() {
@@ -1300,7 +1300,7 @@ window.openLightbox = function(url) {
             const status = document.getElementById('dispatcherAccountsStatus');
             const errorBox = document.getElementById('dispatcherAccountsError');
             if (!body || !isActivityLogAdmin()) return;
-            body.innerHTML = '<tr><td colspan="5" class="px-4 py-10 text-center text-sm text-slate-400">Loading dispatcher accounts...</td></tr>';
+            body.innerHTML = '<tr><td colspan="5" class="px-4 py-10 text-center text-sm text-slate-400">Loading staff accounts...</td></tr>';
             if (errorBox) errorBox.classList.add('hidden');
             try {
                 const token = await activityLogAccessToken();
@@ -1311,9 +1311,9 @@ window.openLightbox = function(url) {
                 renderDispatcherAccounts(payload?.accounts || []);
             } catch (error) {
                 console.error('[Accounts] Failed to load dispatcher accounts:', error);
-                body.innerHTML = `<tr><td colspan="5" class="px-4 py-10 text-center text-sm text-red-600">${escapeHtml(error.message || 'Unable to load dispatcher accounts.')}</td></tr>`;
+                body.innerHTML = `<tr><td colspan="5" class="px-4 py-10 text-center text-sm text-red-600">${escapeHtml(error.message || 'Unable to load staff accounts.')}</td></tr>`;
                 if (status) status.textContent = 'Unable to load accounts';
-                if (errorBox) { errorBox.textContent = error.message || 'Unable to load dispatcher accounts.'; errorBox.classList.remove('hidden'); }
+                if (errorBox) { errorBox.textContent = error.message || 'Unable to load staff accounts.'; errorBox.classList.remove('hidden'); }
             }
         }
 
@@ -1324,6 +1324,7 @@ window.openLightbox = function(url) {
             const id = document.getElementById('dispatcherAccountId');
             const password = document.getElementById('dispatcherPassword');
             const passwordLabel = document.getElementById('dispatcherPasswordLabel');
+            const role = document.getElementById('dispatcherRole');
             const active = document.getElementById('dispatcherIsActive');
             const error = document.getElementById('dispatcherAccountFormError');
             if (!modal) return;
@@ -1331,10 +1332,11 @@ window.openLightbox = function(url) {
             document.getElementById('dispatcherEmail').value = account?.email || '';
             document.getElementById('dispatcherUsername').value = account?.username || '';
             id.value = account?.id || '';
+            role.value = account?.role === 'responder' ? 'responder' : 'dispatcher';
             password.value = '';
             document.getElementById('dispatcherConfirmPassword').value = '';
             active.checked = account ? account.is_active !== false : true;
-            title.textContent = account ? 'Edit Dispatcher Account' : 'Create Dispatcher Account';
+            title.textContent = account ? 'Edit Account' : 'Create Account';
             password.required = !account;
             passwordLabel.textContent = account ? 'New Password (optional)' : 'Password';
             error.classList.add('hidden');
@@ -1355,10 +1357,16 @@ window.openLightbox = function(url) {
             const id = document.getElementById('dispatcherAccountId').value;
             const password = document.getElementById('dispatcherPassword').value;
             const confirmPassword = document.getElementById('dispatcherConfirmPassword').value;
+            const role = document.getElementById('dispatcherRole').value;
             const errorBox = document.getElementById('dispatcherAccountFormError');
             const button = document.getElementById('dispatcherAccountSubmit');
             if (password !== confirmPassword) {
                 errorBox.textContent = 'Passwords do not match.';
+                errorBox.classList.remove('hidden');
+                return;
+            }
+            if (!['dispatcher', 'responder'].includes(role)) {
+                errorBox.textContent = 'Select Dispatcher or Responder as the account role.';
                 errorBox.classList.remove('hidden');
                 return;
             }
@@ -1375,6 +1383,7 @@ window.openLightbox = function(url) {
                     fullname: document.getElementById('dispatcherFullName').value.trim(),
                     email: document.getElementById('dispatcherEmail').value.trim(),
                     username: document.getElementById('dispatcherUsername').value.trim(),
+                    role,
                     password: password || undefined,
                     confirmPassword: confirmPassword || undefined,
                     is_active: document.getElementById('dispatcherIsActive').checked
@@ -1386,6 +1395,10 @@ window.openLightbox = function(url) {
                 });
                 const result = await response.json().catch(() => null);
                 if (!response.ok) throw new Error(result?.error || `Unable to save account (${response.status})`);
+                const savedRole = String(result?.account?.role || '').trim().toLowerCase();
+                if (savedRole !== role) {
+                    throw new Error('The selected role was not persisted. Apply the SAFEZONE role migration and redeploy the account function.');
+                }
                 closeDispatcherAccountModal();
                 await loadDispatcherAccounts();
             } catch (error) {
@@ -1635,7 +1648,7 @@ window.openLightbox = function(url) {
             const value = String(status || '').toLowerCase().trim();
             if (value === 'en_route' || value === 'en route' || value === 'en-route' || value === 'assigned') return 'RESPONDING';
             if (value.includes('respond')) return 'RESPONDING';
-            if (value.includes('resolve') || value === 'completed') return 'RESOLVED';
+            if (value.includes('settle') || value.includes('resolve') || value === 'completed') return 'SETTLED';
             if (value.includes('cancel')) return 'CANCELLED';
             if (value.includes('assign')) return 'EN ROUTE';
             if (value === 'active' || value === 'pending' || value === 'ringing' || value === 'new') return 'ACTIVE';
@@ -1647,7 +1660,7 @@ window.openLightbox = function(url) {
                 ACTIVE: 'bg-sky-500 text-sky-700',
                 'EN ROUTE': 'bg-amber-500 text-amber-700',
                 RESPONDING: 'bg-amber-500 text-amber-700',
-                RESOLVED: 'bg-emerald-500 text-emerald-700',
+                SETTLED: 'bg-emerald-500 text-emerald-700',
                 CANCELLED: 'bg-slate-500 text-slate-700'
             };
             const normalized = normalizeReportStatus(status);
@@ -2160,7 +2173,7 @@ window.openLightbox = function(url) {
                 ACTIVE: 'bg-sky-500 text-sky-700',
                 'EN ROUTE': 'bg-amber-500 text-amber-700',
                 RESPONDING: 'bg-amber-500 text-amber-700',
-                RESOLVED: 'bg-emerald-500 text-emerald-700',
+                SETTLED: 'bg-emerald-500 text-emerald-700',
                 CANCELLED: 'bg-slate-500 text-slate-700'
             };
             const deviceId = report.device_id || report.deviceId || report.reporter_device_id || '-';
@@ -2246,7 +2259,7 @@ window.openLightbox = function(url) {
         window.closeAnalyticsDrillDown = closeAnalyticsDrillDown;
 
         function analyticsStatusStyle(status) {
-            if (status === 'RESOLVED') return ['bg-emerald-500', 'text-emerald-700'];
+            if (status === 'SETTLED') return ['bg-emerald-500', 'text-emerald-700'];
             if (status === 'RESPONDING') return ['bg-amber-500', 'text-amber-700'];
             if (status === 'CANCELLED') return ['bg-slate-500', 'text-slate-700'];
             return ['bg-sky-500', 'text-sky-700'];

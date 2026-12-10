@@ -1661,7 +1661,7 @@ async function acceptCall() {
         console.log('[Admin Call] Metered alertId used for room join:', { callId, activeAlertId: adminState.activeAlertId, meteredAlertId });
         await window.MeteredCall.joinCall({
             alertId: meteredAlertId,
-            role: 'admin',
+            role: String(sessionStorage.getItem('adminRole') || window.safezoneAssignedRole || 'admin').trim().toLowerCase(),
             onConnected: ({ stream }) => {
                 if (String(adminState.activeAlertId || '') !== callId || adminState.isCleaningUp) return;
                 adminState.remoteStream = stream;
