@@ -11,9 +11,9 @@
     <script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="auth.js?v=20261210-website-roles"></script>
-    <script src="map.js?v=20261211-settled-status"></script>
-    <script src="geocoding.js?v=20261203-responder-location"></script>
-    <script src="app.js?v=20261211-settled-status"></script>
+    <script src="map.js?v=20261211-report-location-v2"></script>
+    <script src="geocoding.js?v=20261211-report-location-v2"></script>
+    <script src="app.js?v=20261211-report-location-v2"></script>
     <script src="metered-call.js?v=20261210-callfix" data-metered-call-loader="true"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Inter:wght:wght@400;500;600;700&display=swap');
@@ -308,7 +308,7 @@
             50% { transform: scale(1.18); }
         }
     </style>
-    <link rel="stylesheet" href="styles.css?v=20261206-sidebar-icons">
+    <link rel="stylesheet" href="styles.css?v=20261211-sidebar-icons-v2">
 </head>
 <body class="flex min-h-screen">
 
@@ -651,7 +651,6 @@
                                 <option value="all">All roles</option>
                                 <option value="admin">Admin</option>
                                 <option value="dispatcher">Dispatcher</option>
-                                <option value="responder">Responder</option>
                             </select>
                         </label>
                         <label>
@@ -660,7 +659,6 @@
                                 <option value="all">All categories</option>
                                 <option value="authentication">Authentication</option>
                                 <option value="reports">Reports</option>
-                                <option value="responders">Responders</option>
                                 <option value="accounts">Accounts</option>
                                 <option value="stations">Stations</option>
                                 <option value="system">System</option>

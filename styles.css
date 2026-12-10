@@ -41,6 +41,19 @@ nav.fixed ul a .sidebar-nav-icon {
   min-height: 1.5rem;
   flex: 0 0 1.5rem;
   object-fit: contain;
+  object-position: center;
+  transform-origin: center;
+}
+
+/* Normalize visible artwork because the source PNGs contain different transparent margins. */
+nav.fixed ul a .sidebar-nav-icon[src*="analytics.png"],
+nav.fixed ul a .sidebar-nav-icon[src*="log.png"],
+nav.fixed ul a .sidebar-nav-icon[src*="contact-info.png"] {
+  transform: scale(1.18);
+}
+
+nav.fixed ul a .sidebar-nav-icon[src*="report.png"] {
+  transform: scale(1.18);
 }
 
 main { background: var(--safezone-bg) !important; }

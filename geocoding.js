@@ -20,6 +20,7 @@
     const inFlightByLocationSearch = new Map();
     const locationSuggestionCache = new Map();
     const inFlightByReport = new Map();
+    const resolvedReportLocationById = new Map();
     let locationSearchAbort = null;
     let geocodeQueue = Promise.resolve();
     let lastNominatimRequestAt = 0;
@@ -70,12 +71,55 @@
         return `${Number(latitude).toFixed(7)},${Number(longitude).toFixed(7)}`;
     }
 
+    function coordinatesFromText(value) {
+        const match = String(value || '').trim().match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+        if (!match) return null;
+
+        const latitude = Number(match[1]);
+        const longitude = Number(match[2]);
+        return Number.isFinite(latitude) && Number.isFinite(longitude)
+            ? { latitude, longitude }
+            : null;
+    }
+
     function validCoordinates(report) {
-        const latitude = Number(report?.latitude ?? report?.lat);
-        const longitude = Number(report?.longitude ?? report?.long ?? report?.lng ?? report?.longtitude);
+        const textCoordinates = coordinatesFromText(report?.location_name)
+            || coordinatesFromText(report?.address)
+            || coordinatesFromText(report?.location);
+        const latitude = Number(report?.latitude ?? report?.lat ?? textCoordinates?.latitude);
+        const longitude = Number(report?.longitude ?? report?.long ?? report?.lng ?? report?.longtitude ?? textCoordinates?.longitude);
         if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
         if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) return null;
         return { latitude, longitude };
+    }
+
+    function isCoordinateOnly(value) {
+        return Boolean(coordinatesFromText(value));
+    }
+
+    function getReadableReportLocation(report) {
+        const candidates = [report?.location_name, report?.address, report?.location];
+        const readable = candidates.find(value => {
+            const text = String(value || '').trim();
+            return text && !isCoordinateOnly(text);
+        });
+        if (readable) {
+            const value = String(readable).trim();
+            if (report?.id) resolvedReportLocationById.set(String(report.id), value);
+            return value;
+        }
+
+        return report?.id ? (resolvedReportLocationById.get(String(report.id)) || '') : '';
+    }
+
+    function getReportLocationDisplay(report) {
+        const readable = getReadableReportLocation(report);
+        if (readable) return readable;
+
+        const coordinates = validCoordinates(report);
+        return coordinates
+            ? `${coordinates.latitude.toFixed(6)}, ${coordinates.longitude.toFixed(6)}`
+            : 'Location unavailable';
     }
 
     function uniqueParts(parts) {
@@ -469,25 +513,32 @@
         if (!id || !window.supabaseClient || !locationName) return '';
 
         try {
-            // The filter prevents a late geocoder response from replacing a
-            // valid value written by the mobile app or another admin.
-            const { data, error } = await window.supabaseClient
-                .from('incidents')
-                .update({ location_name: locationName })
-                .eq('id', id)
-                .or('location_name.is.null,location_name.eq.')
-                .select('id, location_name')
-                .maybeSingle();
-
-            if (error) throw error;
-            if (data?.location_name) return String(data.location_name).trim();
-
+            // Read the current value first so a late geocoder response cannot
+            // replace a valid address written by the mobile app or an admin.
             const { data: current, error: readError } = await window.supabaseClient
                 .from('incidents')
                 .select('location_name')
                 .eq('id', id)
                 .maybeSingle();
-            if (!readError && current?.location_name) return String(current.location_name).trim();
+
+            if (readError) throw readError;
+            const currentLocation = String(current?.location_name || '').trim();
+            if (currentLocation && !isCoordinateOnly(currentLocation)) return currentLocation;
+
+            let updateQuery = window.supabaseClient
+                .from('incidents')
+                .update({ location_name: locationName })
+                .eq('id', id);
+            updateQuery = current?.location_name == null
+                ? updateQuery.is('location_name', null)
+                : updateQuery.eq('location_name', current.location_name);
+
+            const { data, error } = await updateQuery
+                .select('id, location_name')
+                .maybeSingle();
+
+            if (error) throw error;
+            if (data?.location_name) return String(data.location_name).trim();
         } catch (error) {
             console.warn('[Geocoding] Could not save location_name for report:', id, error);
         }
@@ -497,9 +548,10 @@
 
     async function ensureReportLocationName(report) {
         if (!report) return report;
-        const existing = String(report.location_name || '').trim();
+        const existing = getReadableReportLocation(report);
         if (existing) {
             report.location_name = existing;
+            if (report.id) resolvedReportLocationById.set(String(report.id), existing);
             return report;
         }
 
@@ -512,8 +564,10 @@
             const locationName = await reverseGeocode(coordinates.latitude, coordinates.longitude);
             if (!locationName) return report;
             const savedLocationName = await saveLocationName(report, locationName);
-            if (!savedLocationName) return report;
-            report.location_name = savedLocationName;
+            // Keep the resolved value available in the current UI even when
+            // RLS or an older schema prevents the optional backfill update.
+            report.location_name = savedLocationName || locationName;
+            if (report.id) resolvedReportLocationById.set(String(report.id), report.location_name);
             window.dispatchEvent(new CustomEvent('safezone:report-location-updated', { detail: { report } }));
             return report;
         })();
@@ -528,7 +582,7 @@
 
     function processReportLocationBackfill(reports) {
         if (backfillPromise || !Array.isArray(reports)) return backfillPromise;
-        const candidates = reports.filter(report => !String(report?.location_name || '').trim() && validCoordinates(report));
+        const candidates = reports.filter(report => !getReadableReportLocation(report) && validCoordinates(report));
         if (!candidates.length) return Promise.resolve();
 
         backfillPromise = (async () => {
@@ -543,6 +597,8 @@
 
     window.ensureReportLocationName = ensureReportLocationName;
     window.processReportLocationBackfill = processReportLocationBackfill;
+    window.getReportLocationDisplay = getReportLocationDisplay;
+    window.getReadableReportLocation = getReadableReportLocation;
     window.reverseGeocodeCoordinates = reverseGeocode;
     window.geocodeLocationName = geocodeLocationName;
     window.searchLocationSuggestions = searchLocationSuggestions;

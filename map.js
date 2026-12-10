@@ -87,6 +87,40 @@ let activeIncomingReportId = null;
 if (!window.allIncidents) window.allIncidents = [];
 if (!window.allIncidentRecords) window.allIncidentRecords = [];
 
+window.addEventListener('safezone:report-location-updated', event => {
+    const resolvedReport = event.detail?.report;
+    const reportId = String(resolvedReport?.id || '');
+    if (!reportId) return;
+
+    window.allIncidentRecords = Array.isArray(window.allIncidentRecords)
+        ? window.allIncidentRecords.map(report => String(report?.id) === reportId ? resolvedReport : report)
+        : window.allIncidentRecords;
+    window.allIncidents = Array.isArray(window.allIncidents)
+        ? window.allIncidents.map(report => String(report?.id) === reportId ? resolvedReport : report)
+        : window.allIncidents;
+
+    const marker = window.incidentLayer?.getLayers?.().find(layer => String(layer?.incidentId || '') === reportId);
+    if (marker) {
+        marker._report = resolvedReport;
+        marker.setPopupContent(getIncidentPopupHtml(resolvedReport, reportId));
+    }
+
+    const detailsModal = document.getElementById('detailsModal');
+    if (detailsModal?.dataset.reportId === reportId) {
+        const locationElement = document.getElementById('mapReportLocationName');
+        if (locationElement) locationElement.textContent = getNotificationLocation(resolvedReport);
+    }
+    const notificationModal = document.getElementById('notificationDetailsModal');
+    if (notificationModal?.dataset.reportId === reportId) {
+        const locationElement = document.getElementById('notificationReportLocationName');
+        if (locationElement) locationElement.textContent = getNotificationReadableLocation(resolvedReport);
+    }
+
+    refreshIncomingReportToastLocation(resolvedReport);
+    renderNotificationPanel();
+    if (typeof window.loadAnalytics === 'function') window.loadAnalytics();
+});
+
 function getCurrentAdminInfo() {
     const adminId = sessionStorage.getItem('adminUserID');
     const adminName = sessionStorage.getItem('adminFullName') || sessionStorage.getItem('adminUser') || 'Admin';
@@ -821,6 +855,22 @@ function displayNextNewReportToast() {
     }, 3000);
 }
 
+function refreshIncomingReportToastLocation(report) {
+    const targetSlot = document.querySelector('.new-report-toast-slot');
+    if (!targetSlot || targetSlot.dataset.active !== 'true') return;
+    if (String(targetSlot.dataset.reportId || '') !== String(report?.id || '')) return;
+
+    const text = targetSlot.querySelector('.toast-text');
+    if (!text) return;
+    const category = report?.category ? String(report.category).toUpperCase() : 'EMERGENCY';
+    const desc = report?.description ? `: ${escapeMapHtml(String(report.description))}` : '';
+    const rawTime = report?.created_at ? parseReportTimestamp(report.created_at) : new Date();
+    const time = rawTime && !Number.isNaN(rawTime.getTime())
+        ? new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: window.SAFEZONE_TIME_ZONE || 'Asia/Manila' }).format(rawTime)
+        : new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: window.SAFEZONE_TIME_ZONE || 'Asia/Manila' }).format(new Date());
+    text.innerHTML = `<strong>${escapeMapHtml(category)}</strong>${desc}<br><span style="opacity:.9">${escapeMapHtml(getNotificationLocation(report) || 'Location unavailable')}</span><br><span style="opacity:.75">${escapeMapHtml(time)}</span>`;
+}
+
 function showCategoryReports(category) {
     const panel = document.getElementById('categoryReportsPanel');
     const titleEl = document.getElementById('categoryReportsTitle');
@@ -1096,8 +1146,8 @@ function openMapReportDetails(report) {
     const description = String(report.description || 'No description provided');
     const location = getNotificationLocation(report);
     const timestamp = formatNotificationTimestamp(report);
-    const lat = Number(report.latitude || report.lat);
-    const lng = Number(report.longitude || report?.long || report?.longtitude);
+    const lat = Number(report.latitude ?? report.lat);
+    const lng = Number(report.longitude ?? report?.long ?? report?.lng ?? report?.longtitude);
     const isTerminal = status === 'SETTLED' || status === 'CANCELLED';
 
     if (!isTerminal && Number.isFinite(lat) && Number.isFinite(lng) && map) {
@@ -1155,7 +1205,7 @@ function openMapReportDetails(report) {
             <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 sm:col-span-2">
                 <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Location Information</dt>
                 <dd class="mt-2 space-y-2 text-sm text-slate-800">
-                    <div><span class="block text-xs font-semibold text-slate-500">Location Name</span><span class="mt-1 block break-words font-medium">${escapeMapHtml(location)}</span></div>
+                    <div><span class="block text-xs font-semibold text-slate-500">Location Name</span><span id="mapReportLocationName" class="mt-1 block break-words font-medium">${escapeMapHtml(location)}</span></div>
                     ${Number.isFinite(lat) && Number.isFinite(lng) ? `<div class="border-t border-slate-200 pt-2"><span class="block text-xs font-semibold text-slate-500">Location Coordinates</span><span class="mt-1 block break-all font-mono text-sm text-slate-800">${escapeMapHtml(`${lat.toFixed(6)}, ${lng.toFixed(6)}`)}</span></div>` : ''}
                 </dd>
             </div>
@@ -1188,6 +1238,7 @@ function openNotificationDetailsModal(report) {
     const content = document.getElementById('notificationDetailsContent');
     const title = document.getElementById('notificationDetailsTitle');
     if (!modal || !content) return;
+    modal.dataset.reportId = String(report?.id || '');
 
     if (title) {
         title.textContent = `${type} report - ${timestamp}`;
@@ -1259,7 +1310,7 @@ function openNotificationDetailsModal(report) {
             <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 sm:col-span-2">
                 <dt class="text-xs font-bold uppercase tracking-wide text-slate-500">Location Information</dt>
                 <dd class="mt-2 space-y-2 text-sm text-slate-800">
-                    <div><span class="block text-xs font-semibold text-slate-500">Location Name</span><span class="mt-1 block break-words font-medium">${escapeMapHtml(location)}</span></div>
+                    <div><span class="block text-xs font-semibold text-slate-500">Location Name</span><span id="notificationReportLocationName" class="mt-1 block break-words font-medium">${escapeMapHtml(location)}</span></div>
                 </dd>
             </div>
             ${metaFields || ''}
@@ -1311,27 +1362,15 @@ function getReporterDeviceId(report) {
 }
 
 function getNotificationLocation(report) {
-    const locationName = report?.location_name;
-    if (locationName && String(locationName).trim()) return String(locationName).trim();
-
-    const savedAddress = report?.address || report?.location;
-    if (savedAddress && String(savedAddress).trim()) return String(savedAddress).trim();
+    if (typeof window.getReportLocationDisplay === 'function') return window.getReportLocationDisplay(report);
 
     const lat = Number(report?.latitude ?? report?.lat);
-    const lng = Number(report?.longitude ?? report?.long ?? report?.lng);
-    if (Number.isFinite(lat) && Number.isFinite(lng)) return `${lat.toFixed(6)}, ${lng.toFixed(6)}`;
-
-    return '';
+    const lng = Number(report?.longitude ?? report?.long ?? report?.lng ?? report?.longtitude);
+    return Number.isFinite(lat) && Number.isFinite(lng) ? `${lat.toFixed(6)}, ${lng.toFixed(6)}` : '';
 }
 
 function getNotificationReadableLocation(report) {
-    const coordinateOnly = /^\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*$/;
-    const candidates = [report?.location_name, report?.address, report?.location];
-    const readable = candidates.find(value => {
-        const text = String(value || '').trim();
-        return text && !coordinateOnly.test(text);
-    });
-    return readable ? String(readable).trim() : 'Location unavailable';
+    return getNotificationLocation(report) || 'Location unavailable';
 }
 
 function formatNotificationTimestamp(report) {
@@ -1546,14 +1585,17 @@ async function loadReports() {
         window.allIncidentRecords = Array.isArray(data) ? data : [];
         updateIncidentAnalyticsBar();
         window.allIncidents = (data || []).filter(report => {
-            const lat = report.latitude || report.lat;
-            const lng = report.longitude || report.long || report.longtitude;
-            return lat && lng && isPointInPolygon(lat, lng);
+            const lat = Number(report.latitude ?? report.lat);
+            const lng = Number(report.longitude ?? report.long ?? report.lng ?? report.longtitude);
+            return Number.isFinite(lat) && Number.isFinite(lng) && isPointInPolygon(lat, lng);
         });
         window.incidentLayer.clearLayers();
         window.allIncidents.forEach(report => addIncidentMarker(report));
         renderNotificationPanel();
         updateActiveCounters();
+        window.processReportLocationBackfill?.(window.allIncidentRecords)?.catch?.(error => {
+            console.warn('[Map] Report address backfill failed:', error);
+        });
     } catch (err) {
         console.error('Exception in loadReports:', err);
     }
@@ -1591,13 +1633,7 @@ function getHandledByHtml(report, id) {
 }
 
 function getReportCompleteAddress(report) {
-    const locationName = report?.location_name;
-    if (locationName && String(locationName).trim()) return String(locationName).trim();
-
-    const savedAddress = report?.address || report?.location;
-    if (savedAddress && String(savedAddress).trim()) return String(savedAddress).trim();
-
-    return '';
+    return getNotificationLocation(report);
 }
 
 function getReportPopupLocation(report) {
@@ -1636,8 +1672,8 @@ function getPopupReportStatus(status) {
 }
 
 function getIncidentPopupHtml(report, id) {
-    const lat = Number(report.latitude || report.lat);
-    const lng = Number(report.longitude || report.long || report.longtitude);
+    const lat = Number(report.latitude ?? report.lat);
+    const lng = Number(report.longitude ?? report.long ?? report.lng ?? report.longtitude);
     const category = String(report.category || '').toLowerCase().trim();
     const isPolice = category.includes('police');
     const isFire = category.includes('fire');
@@ -1697,10 +1733,17 @@ function getIncidentPopupHtml(report, id) {
 async function refreshReportPopupAddress(report, marker) {
     if (!report || !marker) return;
     const lat = Number(report.latitude || report.lat);
-    const lng = Number(report.longitude || report.long || report.longtitude);
+    const lng = Number(report.longitude ?? report.long ?? report.lng ?? report.longtitude);
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
 
     try {
+        const ensureLocation = window.ensureReportLocationName;
+        if (typeof ensureLocation === 'function') {
+            const resolvedReport = await ensureLocation(report);
+            if (resolvedReport?.location_name) marker.setPopupContent(getIncidentPopupHtml(resolvedReport, report.id));
+            return;
+        }
+
         const resolver = window.reverseGeocodeCoordinates;
         if (typeof resolver === 'function') {
             const address = await resolver(lat, lng);
@@ -1723,8 +1766,8 @@ function addIncidentMarker(report) {
         if (exists) return false;
     }
 
-    const lat = report.latitude || report.lat;
-    const lng = report.longitude || report.long || report.longtitude;
+    const lat = report.latitude ?? report.lat;
+    const lng = report.longitude ?? report.long ?? report.lng ?? report.longtitude;
     if (!lat || !lng || !isPointInPolygon(lat, lng)) return false;
 
     const category = String(report.category || '').toLowerCase().trim();
@@ -2170,6 +2213,9 @@ if (window.supabaseClient) {
 
                 renderNotificationPanel();
                 updateActiveCounters();
+                window.processReportLocationBackfill?.([report])?.catch?.(error => {
+                    console.warn('[Map] Realtime report address lookup failed:', error);
+                });
                 if (typeof window.loadAnalytics === 'function') window.loadAnalytics();
             }
         })
@@ -2265,7 +2311,7 @@ function panToNotificationReport(report, retryCount = 0) {
     if (status === 'SETTLED' || status === 'CANCELLED') return false;
 
     const lat = Number(report?.latitude ?? report?.lat);
-    const lng = Number(report?.longitude ?? report?.long ?? report?.longtitude);
+    const lng = Number(report?.longitude ?? report?.long ?? report?.lng ?? report?.longtitude);
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
 
     if (typeof window.initializeMap === 'function') window.initializeMap();

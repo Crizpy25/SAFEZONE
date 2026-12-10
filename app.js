@@ -884,8 +884,10 @@ window.openLightbox = function(url) {
             const locationCounts = records.reduce((result, record) => {
                 const lat = Number(record.latitude ?? record.lat);
                 const lng = Number(record.longitude ?? record.long ?? record.lng);
-                const label = record.location_name || record.address || record.location;
-                const key = label ? String(label).trim() : (Number.isFinite(lat) && Number.isFinite(lng) ? `${lat.toFixed(3)}, ${lng.toFixed(3)}` : 'Unknown location');
+                const label = getAppReportLocationDisplay(record);
+                const key = label && label !== 'Location unavailable'
+                    ? String(label).trim()
+                    : (Number.isFinite(lat) && Number.isFinite(lng) ? `${lat.toFixed(3)}, ${lng.toFixed(3)}` : 'Unknown location');
                 if (key) result[key] = (result[key] || 0) + 1;
                 return result;
             }, {});
@@ -1603,6 +1605,33 @@ window.openLightbox = function(url) {
         let allReports = [];
         let refreshTimer = null;
 
+        window.addEventListener('safezone:report-location-updated', event => {
+            const resolvedReport = event.detail?.report;
+            const reportId = String(resolvedReport?.id || '');
+            if (!reportId) return;
+
+            allReports = allReports.map(report => String(report?.id) === reportId ? resolvedReport : report);
+            renderReports();
+
+            const detailsModal = document.getElementById('detailsModal');
+            if (detailsModal?.dataset.reportId === reportId) {
+                const locationElement = document.getElementById('reportLocationName');
+                if (locationElement) locationElement.textContent = getAppReportLocationDisplay(resolvedReport);
+            }
+        });
+
+        function getAppReportLocationDisplay(report) {
+            if (typeof window.getReportLocationDisplay === 'function') return window.getReportLocationDisplay(report);
+
+            const savedLocation = report?.location_name || report?.address || report?.location;
+            if (savedLocation) return String(savedLocation).trim();
+            const latitude = Number(report?.latitude ?? report?.lat);
+            const longitude = Number(report?.longitude ?? report?.long ?? report?.lng ?? report?.longtitude);
+            return Number.isFinite(latitude) && Number.isFinite(longitude)
+                ? `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`
+                : 'Location unavailable';
+        }
+
         function getReportImageSource(report) {
             const candidates = [
                 report?.image_url,
@@ -1759,6 +1788,7 @@ window.openLightbox = function(url) {
                 const category = analyticsCategory(report.category);
                 const presentation = analyticsPresentation[category] || analyticsPresentation.Other;
                 const image = getImageUrl(getReportImageSource(report));
+                const location = getAppReportLocationDisplay(report);
                 return `<article class="p-4 cursor-pointer transition hover:bg-slate-50" data-report-index="${index}" role="button" tabindex="0">
                     <div class="flex items-start justify-between gap-3">
                         <div class="min-w-0">
@@ -1768,6 +1798,7 @@ window.openLightbox = function(url) {
                                 <span class="text-xs text-slate-500">${date ? escapeHtml(formatDate(date) + ' ' + formatTime(date)) : '-'}</span>
                             </div>
                             <p class="line-clamp-2 text-sm text-slate-800">${escapeHtml(report.description || 'No description provided')}</p>
+                            <p class="mt-2 line-clamp-2 text-xs text-slate-500"><span class="font-semibold text-slate-600">Location:</span> ${escapeHtml(location)}</p>
                         </div>
                         ${image ? `<button type="button" data-preview-src="${escapeHtml(image)}" class="h-16 w-16 shrink-0 overflow-hidden rounded-lg border border-slate-200 bg-slate-100"><img src="${escapeHtml(image)}" alt="Report" class="h-full w-full object-cover"></button>` : ''}
                     </div>
@@ -1814,6 +1845,9 @@ window.openLightbox = function(url) {
             }
             allReports = Array.isArray(data) ? data : [];
             renderReports();
+            window.processReportLocationBackfill?.(allReports)?.catch?.(error => {
+                console.warn('[Reports] Report address backfill failed:', error);
+            });
         }
 
         function updateCustomDateRangeVisibility() {
@@ -1853,6 +1887,7 @@ window.openLightbox = function(url) {
                     if (!incoming?.id) return;
                     allReports = [incoming, ...allReports.filter(report => String(report.id) !== String(incoming.id))];
                     renderReports();
+                    window.processReportLocationBackfill?.([incoming])?.catch?.(error => console.warn('[Reports] Incoming address lookup failed:', error));
                 })
                 .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'incidents' }, payload => {
                     const incoming = payload.new;
@@ -1862,6 +1897,7 @@ window.openLightbox = function(url) {
                         ? allReports.map(report => String(report.id) === String(incoming.id) ? incoming : report)
                         : [incoming, ...allReports];
                     renderReports();
+                    window.processReportLocationBackfill?.([incoming])?.catch?.(error => console.warn('[Reports] Updated address lookup failed:', error));
                 })
                 .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'incidents' }, payload => {
                     const removedId = payload.old?.id;
@@ -2179,7 +2215,7 @@ window.openLightbox = function(url) {
             const deviceId = report.device_id || report.deviceId || report.reporter_device_id || '-';
             const image = getImageUrl(getReportImageSource(report));
             const latitude = Number(report.latitude ?? report.lat);
-            const longitude = Number(report.longitude ?? report.long ?? report.longtitude);
+            const longitude = Number(report.longitude ?? report.long ?? report.lng ?? report.longtitude);
             const location = await resolveReportAddress(report);
 
             const workflowAction = typeof window.getReportWorkflowAction === 'function'
@@ -2297,13 +2333,14 @@ window.openLightbox = function(url) {
         window.openAnalyticsDrillDownFromEvent = openAnalyticsDrillDownFromEvent;
 
         async function resolveReportAddress(report) {
-            const locationName = report?.location_name;
-            if (locationName && String(locationName).trim()) return String(locationName).trim();
-
-            const savedAddress = report?.address || report?.location;
-            if (savedAddress && String(savedAddress).trim()) return String(savedAddress).trim();
-
-            return '';
+            if (typeof window.ensureReportLocationName === 'function') {
+                try {
+                    await window.ensureReportLocationName(report);
+                } catch (error) {
+                    console.warn('[Report Details] Address lookup failed:', error);
+                }
+            }
+            return getAppReportLocationDisplay(report);
         }
 
         let stationLocationMap = null;
