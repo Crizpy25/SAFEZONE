@@ -1,6 +1,7 @@
 const SUPABASE_URL = 'https://zjedyulcrxcttbukbynh.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_O4_Gy_uk6L50ARMA8QnP1g_QEAS2lJJ';
 const SAFEZONE_TIME_ZONE = 'Asia/Manila';
+const SAFEZONE_API_URL = 'http://localhost:3000';
 const SAFEZONE_ACCOUNT_ROLES = Object.freeze(['admin', 'dispatcher', 'responder']);
 const SAFEZONE_WEBSITE_LOGIN_ROLES = Object.freeze(['admin', 'dispatcher']);
 
@@ -54,7 +55,8 @@ function clearLocalAuthState() {
         'adminRole',
         'loginTime',
         'adminPeerId',
-        'skipPeerCleanup'
+        'skipPeerCleanup',
+        'safezoneApiToken'
     ];
 
     sessionKeys.forEach((key) => sessionStorage.removeItem(key));
@@ -74,6 +76,8 @@ function clearLocalAuthState() {
     localStorage.removeItem('loginTime');
     localStorage.removeItem('adminPeerId');
     localStorage.removeItem('skipPeerCleanup');
+    localStorage.removeItem('safezoneApiToken');
+
 }
 
 async function setAdminLoginState(userID, loggedIn) {
@@ -322,182 +326,144 @@ async function attemptSecureLogin(username, password, role) {
     }
 }
 
+
 async function handleLogin(event) {
     event.preventDefault();
 
     const requestedRole = selectedLoginRole();
-    const username = ((document.getElementById('username') || {}).value || '').trim();
-    const password = (document.getElementById('password') || {}).value || '';
+    const username = (
+        document.getElementById('username')?.value || ''
+    ).trim();
+
+    const password =
+        document.getElementById('password')?.value || '';
+
     const errorMessage = document.getElementById('errorMessage');
+    const submitButton = document.querySelector(
+        '#loginForm button[type="submit"]'
+    );
 
     const showLoginError = (message = 'Invalid username or password') => {
         if (errorMessage) {
             errorMessage.textContent = message;
             errorMessage.classList.remove('hidden');
         }
+
         const passwordInput = document.getElementById('password');
         if (passwordInput) passwordInput.value = '';
     };
 
+    if (errorMessage) {
+        errorMessage.classList.add('hidden');
+    }
+
     if (!isWebsiteLoginRole(requestedRole)) {
         setLoginRoleError('Select Admin or Dispatcher before signing in.');
-        showLoginError('Responders must sign in through the SAFEZONE mobile app.');
+        showLoginError(
+            'Responders must sign in through the SAFEZONE mobile app.'
+        );
         return;
     }
+
     setLoginRoleError();
 
     if (!username || !password) {
-        showLoginError('Enter your username and password');
+        showLoginError('Enter your username and password.');
         return;
     }
 
     try {
-        const secureResult = await attemptSecureLogin(username, password, requestedRole);
-        if (secureResult?.error) {
-            showLoginError(secureResult.error);
-            return;
-        }
-        if (secureResult?.admin) {
-            const admin = secureResult.admin;
-            sessionStorage.setItem('adminLoggedIn', 'true');
-            sessionStorage.setItem('adminUser', admin.username);
-            sessionStorage.setItem('adminUserID', String(admin.id));
-            sessionStorage.setItem('adminFullName', admin.fullname || admin.username);
-            sessionStorage.setItem('adminRole', String(admin.role).toLowerCase());
-            sessionStorage.setItem('loginTime', new Date().toISOString());
-            window.location.href = 'index.html';
-            return;
+        if (submitButton) {
+            submitButton.disabled = true;
+            submitButton.textContent = 'Signing in...';
         }
 
-        let adminLookup = await db
-            .from('admins')
-            .select('id, username, fullname, email, password, auth_user_id, role, is_active, is_online, is_logged_in, last_seen, last_login')
-            .eq('username', username)
-            .maybeSingle();
-        if (adminLookup.error && /is_active|column/i.test(adminLookup.error.message || '')) {
-            adminLookup = await db
-                .from('admins')
-                .select('id, username, fullname, email, password, auth_user_id, role, is_online, is_logged_in, last_seen, last_login')
-                .eq('username', username)
-                .maybeSingle();
-        }
-        const { data: admin, error: lookupError } = adminLookup;
-
-        if (lookupError) throw lookupError;
-        if (!admin) {
-            showLoginError();
-            return;
-        }
-
-        let passwordMatches = false;
-        if (typeof admin.password === 'string' && admin.password.startsWith('$2')) {
-            passwordMatches = typeof bcrypt !== 'undefined'
-                ? bcrypt.compareSync(password, admin.password)
-                : false;
-        } else {
-            passwordMatches = password === admin.password;
-        }
-
-        if (!passwordMatches && admin.email) {
-            const { data: authData, error: authError } = await db.auth.signInWithPassword({
-                email: admin.email,
-                password
-            });
-            passwordMatches = !authError && Boolean(authData?.user);
-        }
-
-        if (!passwordMatches) {
-            showLoginError();
-            return;
-        }
-
-        const assignedRole = String(admin.role || '').trim().toLowerCase();
-        if (!isSupportedAccountRole(assignedRole)) {
-            showLoginError('This account has no valid assigned role. Contact an administrator.');
-            return;
-        }
-        if (!isWebsiteLoginRole(assignedRole)) {
-            showLoginError('Responder accounts must sign in through the SAFEZONE mobile app.');
-            return;
-        }
-        if (assignedRole !== requestedRole) {
-            const selectedLabel = accountRoleLabel(requestedRole);
-            const assignedLabel = accountRoleLabel(assignedRole);
-            showLoginError(`Role mismatch: this account is assigned to ${assignedLabel}, not ${selectedLabel}.`);
-            return;
-        }
-        if (admin.is_active === false) {
-            showLoginError('This account is inactive. Contact an administrator.');
-            return;
-        }
-
-        // Keep the legacy custom-admin login compatible while also establishing
-        // the Supabase Auth session required by secure Edge Functions.
-        if (admin.email) {
-            const { error: authError } = await db.auth.signInWithPassword({
-                email: admin.email,
-                password
-            });
-            if (authError) {
-                console.warn('Supabase Auth session was not created; legacy login will continue:', authError.message);
-            }
-        }
-
-        const lastLoginStamp = admin.last_seen || admin.last_login;
-        if (admin.is_online === true || admin.is_logged_in === true) {
-            if (!isLoginSessionStale(lastLoginStamp)) {
-                showLoginError('This admin account is already logged in');
-                return;
-            }
-
-            const { error: staleSessionError } = await db
-                .from('admins')
-                .update({
-                    is_online: false,
-                    is_logged_in: false,
-                    call_status: 'offline',
-                    peer_id: null,
-                    last_seen: new Date().toISOString()
+        // Authenticate using the Node.js and SQL Server backend
+        const response = await fetch(
+            `${SAFEZONE_API_URL}/api/auth/login`,
+            {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json'
+                },
+                body: JSON.stringify({
+                    username,
+                    password,
+                    role: requestedRole
                 })
-                .eq('id', admin.id);
+            }
+        );
 
-            if (staleSessionError) throw staleSessionError;
-        }
+        const result = await response.json();
 
-        const { data: claimedAdmin, error: claimError } = await db
-            .from('admins')
-            .update({
-                is_online: true,
-                is_logged_in: true,
-                call_status: 'available',
-                last_login: new Date().toISOString(),
-                last_seen: new Date().toISOString()
-            })
-            .eq('id', admin.id)
-            .eq('is_online', false)
-            .eq('is_logged_in', false)
-            .select('id')
-            .maybeSingle();
-
-        if (claimError) throw claimError;
-        if (!claimedAdmin) {
-            showLoginError('This admin account is already logged in.');
+        if (!response.ok || !result.success) {
+            showLoginError(
+                result.message || 'Unable to sign in.'
+            );
             return;
         }
 
+        if (!result.token || !result.user) {
+            showLoginError('The backend returned an incomplete login response.');
+            return;
+        }
+
+        const user = result.user;
+        const assignedRole = String(user.role || '').toLowerCase();
+
+        if (!isWebsiteLoginRole(assignedRole)) {
+            showLoginError(
+                'Responder accounts must sign in through the SAFEZONE mobile app.'
+            );
+            return;
+        }
+
+        if (assignedRole !== requestedRole) {
+            showLoginError(
+                `Role mismatch: this account is assigned to ${accountRoleLabel(assignedRole)}.`
+            );
+            return;
+        }
+
+        // Store the backend JWT for protected API requests
+        sessionStorage.setItem('safezoneApiToken', result.token);
+
+        // Preserve the existing website session variables
         sessionStorage.setItem('adminLoggedIn', 'true');
-        sessionStorage.setItem('adminUser', admin.username);
-        sessionStorage.setItem('adminUserID', String(admin.id));
-        sessionStorage.setItem('adminFullName', admin.fullname || admin.username);
+        sessionStorage.setItem('adminUser', user.username);
+        sessionStorage.setItem('adminUserID', String(user.id));
+        sessionStorage.setItem(
+            'adminFullName',
+            user.fullname || user.username
+        );
         sessionStorage.setItem('adminRole', assignedRole);
         sessionStorage.setItem('loginTime', new Date().toISOString());
 
-        await recordAuthenticationActivity('login', 'User signed in to SAFEZONE.');
+        // Preserve the existing Supabase online-presence functionality
+        try {
+            await setAdminLoginState(user.id, true);
+        } catch (presenceError) {
+            console.warn(
+                'Could not update Supabase online status:',
+                presenceError.message
+            );
+        }
 
         window.location.href = 'index.html';
-    } catch (err) {
-        console.error('Login failed:', err);
-        showLoginError(err.message || 'Unable to log in right now');
+
+    } catch (error) {
+        console.error('Backend login error:', error);
+
+        showLoginError(
+            'Unable to connect to the SafeZone server. Make sure your backend is running.'
+        );
+
+    } finally {
+        if (submitButton) {
+            submitButton.disabled = false;
+            submitButton.textContent = 'Login';
+        }
     }
 }
 

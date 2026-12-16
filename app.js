@@ -956,15 +956,15 @@ window.openLightbox = function(url) {
             total: 0,
             totalPages: 1,
             records: [],
+            allRecords: [],
             loading: false,
             searchTimer: null,
             eventsBound: false,
-            realtimeChannel: null
+            refreshTimer: null
         };
 
         function activityLogFunctionUrl() {
-            const baseUrl = typeof SUPABASE_URL !== 'undefined' ? SUPABASE_URL : '';
-            return baseUrl ? `${baseUrl.replace(/\/$/, '')}/functions/v1/activity-log` : '';
+            return `${REPORT_API_BASE_URL.replace(/\/$/, '')}/api/activity-logs`;
         }
 
         function activityLogDateBounds() {
@@ -997,39 +997,13 @@ window.openLightbox = function(url) {
         }
 
         async function activityLogAccessToken() {
-            const client = window.supabaseClient;
-            if (!client?.auth?.getSession) return null;
-            const { data, error } = await client.auth.getSession();
-            if (error) throw error;
-            return data?.session?.access_token || null;
+            return sessionStorage.getItem('safezoneApiToken');
         }
 
-        async function recordActivityLog(eventData) {
-            const endpoint = activityLogFunctionUrl();
-            if (!endpoint) return false;
-            try {
-                const token = await activityLogAccessToken();
-                if (!token) return false;
-                const response = await fetch(endpoint, {
-                    method: 'POST',
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                        'Content-Type': 'application/json',
-                        Accept: 'application/json'
-                    },
-                    body: JSON.stringify(eventData || {})
-                });
-                if (!response.ok) {
-                    const payload = await response.json().catch(() => null);
-                    throw new Error(payload?.error || `Activity log write failed (${response.status})`);
-                }
-                if (window.location.hash === '#activity-log') loadActivityLogs();
-                return true;
-            } catch (error) {
-                // Logging must not block the primary report or station action.
-                console.error('[Activity Log] Failed to record activity:', error);
-                return false;
-            }
+        async function recordActivityLog() {
+            // Activity writes are recorded by the corresponding backend controllers.
+            // Do not issue a second client-side write.
+            return false;
         }
 
         function activityLogDate(value, includeSeconds = false) {
@@ -1128,37 +1102,54 @@ window.openLightbox = function(url) {
             if (!body || !isActivityLogAdmin()) return;
             if (resetPage) activityLogState.page = 1;
             const errorBox = document.getElementById('activityLogError');
-            const endpoint = activityLogFunctionUrl();
-            if (!endpoint) return;
-
             activityLogState.loading = true;
             if (errorBox) errorBox.classList.add('hidden');
             body.innerHTML = '<tr><td colspan="7" class="px-4 py-10 text-center text-sm text-slate-400">Loading activity...</td></tr>';
             updateActivityLogPagination();
             try {
                 const token = await activityLogAccessToken();
-                if (!token) throw new Error('Your secure session is unavailable. Please sign in again.');
-                const params = new URLSearchParams({ page: String(activityLogState.page), pageSize: String(activityLogState.pageSize) });
-                const search = document.getElementById('activityLogSearch')?.value.trim();
-                const role = document.getElementById('activityLogRoleFilter')?.value;
-                const category = document.getElementById('activityLogCategoryFilter')?.value;
-                if (search) params.set('search', search);
-                if (role && role !== 'all') params.set('actorRole', role);
-                if (category && category !== 'all') params.set('category', category);
+                if (!token) throw new Error('Your SafeZone session is unavailable or expired. Please sign in again.');
+                let response;
+                try {
+                    response = await fetch(activityLogFunctionUrl(), {
+                        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
+                    });
+                } catch (_) {
+                    throw new Error('Unable to connect to the SafeZone server. Check that the backend is running.');
+                }
+                const payload = await response.json().catch(() => null);
+                if (!response.ok || payload?.success === false) {
+                    if (response.status === 401 || response.status === 403) throw new Error('Your SafeZone session is invalid or expired, or your account is not authorized to view activity logs.');
+                    throw new Error(payload?.message || `Activity log request failed (${response.status}).`);
+                }
+                if (!Array.isArray(payload?.logs)) throw new Error('The activity log response did not contain a logs array.');
+                activityLogState.allRecords = payload.logs;
+
+                const search = String(document.getElementById('activityLogSearch')?.value || '').trim().toLowerCase();
+                const role = String(document.getElementById('activityLogRoleFilter')?.value || 'all').toLowerCase();
+                const category = String(document.getElementById('activityLogCategoryFilter')?.value || 'all').toLowerCase();
                 const dates = activityLogDateBounds();
-                if (dates.from) params.set('from', dates.from);
-                if (dates.to) params.set('to', dates.to);
-
-                const response = await fetch(`${endpoint}?${params.toString()}`, {
-                    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
+                const from = dates.from ? new Date(dates.from) : null;
+                const to = dates.to ? new Date(dates.to) : null;
+                const filtered = activityLogState.allRecords.filter(record => {
+                    const actorRole = String(record.actor_role || record.role || '').toLowerCase();
+                    const recordCategory = String(record.category || '').toLowerCase();
+                    if (role !== 'all' && actorRole !== role) return false;
+                    if (category !== 'all' && recordCategory !== category) return false;
+                    if (search && ![record.actor_name, record.user_name, record.actor_id, record.action, record.category, record.description, record.activity, record.target_id, record.target_type]
+                        .some(value => String(value || '').toLowerCase().includes(search))) return false;
+                    if (from || to) {
+                        const createdAt = record.created_at ? new Date(record.created_at) : null;
+                        if (!createdAt || Number.isNaN(createdAt.getTime()) || (from && createdAt < from) || (to && createdAt > to)) return false;
+                    }
+                    return true;
                 });
-                let payload = null;
-                try { payload = await response.json(); } catch (_) { payload = null; }
-                if (!response.ok) throw new Error(payload?.error || `Activity log request failed (${response.status})`);
-
-                activityLogState.total = Number(payload?.total) || 0;
-                activityLogState.totalPages = Math.max(1, Number(payload?.totalPages) || Math.ceil(activityLogState.total / activityLogState.pageSize) || 1);
-                renderActivityLogRows(payload?.activities || payload?.data || []);
+                activityLogState.total = filtered.length;
+                activityLogState.totalPages = Math.max(1, Math.ceil(filtered.length / activityLogState.pageSize));
+                activityLogState.page = Math.min(activityLogState.page, activityLogState.totalPages);
+                const start = (activityLogState.page - 1) * activityLogState.pageSize;
+                renderActivityLogRows(filtered.slice(start, start + activityLogState.pageSize));
+                if (errorBox) errorBox.classList.add('hidden');
             } catch (error) {
                 console.error('[Activity Log] Failed to load:', error);
                 activityLogState.total = 0;
@@ -1208,13 +1199,10 @@ window.openLightbox = function(url) {
         }
 
         function subscribeToActivityLogChanges() {
-            if (activityLogState.realtimeChannel || !window.supabaseClient?.channel) return;
-            activityLogState.realtimeChannel = window.supabaseClient
-                .channel('safezone-activity-log-page')
-                .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'activity_logs' }, () => {
-                    if (window.location.hash === '#activity-log' && isActivityLogAdmin()) loadActivityLogs();
-                })
-                .subscribe();
+            if (activityLogState.refreshTimer) return;
+            activityLogState.refreshTimer = window.setInterval(() => {
+                if (!document.hidden && window.location.hash === '#activity-log' && isActivityLogAdmin()) loadActivityLogs();
+            }, 30000);
         }
 
         function activityDetailValue(value, emptyText = 'No value recorded.') {
@@ -1266,9 +1254,34 @@ window.openLightbox = function(url) {
             saving: false
         };
 
-        function dispatcherAccountsFunctionUrl() {
-            const baseUrl = typeof SUPABASE_URL !== 'undefined' ? SUPABASE_URL : '';
-            return baseUrl ? `${baseUrl.replace(/\/$/, '')}/functions/v1/admin-dispatchers` : '';
+        async function dispatcherAccountsApiRequest(path, options = {}) {
+            const token = sessionStorage.getItem('safezoneApiToken');
+            if (!token) throw new Error('Please sign in again to manage accounts.');
+
+            const baseUrl = window.SAFEZONE_API_URL || 'http://localhost:3000';
+            const headers = {
+                Accept: 'application/json',
+                Authorization: `Bearer ${token}`,
+                ...(options.headers || {})
+            };
+            if (options.body) headers['Content-Type'] = 'application/json';
+
+            let response;
+            try {
+                response = await fetch(`${baseUrl.replace(/\/$/, '')}${path}`, { ...options, headers });
+            } catch (_) {
+                throw new Error('Unable to connect to the SafeZone server. Check that the backend is running.');
+            }
+
+            let payload = {};
+            try { payload = await response.json(); } catch (_) {}
+            if (response.status === 401) {
+                throw new Error('Your session is invalid or expired. Please sign in again.');
+            }
+            if (!response.ok || payload.success === false) {
+                throw new Error(payload.message || `Server request failed (${response.status}).`);
+            }
+            return payload;
         }
 
         function dispatcherAccountStatusBadge(isActive) {
@@ -1305,12 +1318,8 @@ window.openLightbox = function(url) {
             body.innerHTML = '<tr><td colspan="5" class="px-4 py-10 text-center text-sm text-slate-400">Loading staff accounts...</td></tr>';
             if (errorBox) errorBox.classList.add('hidden');
             try {
-                const token = await activityLogAccessToken();
-                if (!token) throw new Error('Your secure session is unavailable. Please sign in again.');
-                const response = await fetch(dispatcherAccountsFunctionUrl(), { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' } });
-                const payload = await response.json().catch(() => null);
-                if (!response.ok) throw new Error(payload?.error || `Unable to load accounts (${response.status})`);
-                renderDispatcherAccounts(payload?.accounts || []);
+                const payload = await dispatcherAccountsApiRequest('/api/accounts');
+                renderDispatcherAccounts(payload.accounts || []);
             } catch (error) {
                 console.error('[Accounts] Failed to load dispatcher accounts:', error);
                 body.innerHTML = `<tr><td colspan="5" class="px-4 py-10 text-center text-sm text-red-600">${escapeHtml(error.message || 'Unable to load staff accounts.')}</td></tr>`;
@@ -1377,30 +1386,20 @@ window.openLightbox = function(url) {
             button.textContent = 'Saving...';
             errorBox.classList.add('hidden');
             try {
-                const token = await activityLogAccessToken();
-                if (!token) throw new Error('Your secure session is unavailable. Please sign in again.');
                 const payload = {
-                    action: id ? 'update' : 'create',
-                    id: id ? Number(id) : undefined,
                     fullname: document.getElementById('dispatcherFullName').value.trim(),
                     email: document.getElementById('dispatcherEmail').value.trim(),
                     username: document.getElementById('dispatcherUsername').value.trim(),
                     role,
-                    password: password || undefined,
-                    confirmPassword: confirmPassword || undefined,
                     is_active: document.getElementById('dispatcherIsActive').checked
                 };
-                const response = await fetch(dispatcherAccountsFunctionUrl(), {
-                    method: 'POST',
-                    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+                if (password) payload.password = password;
+
+                const path = id ? `/api/accounts/${encodeURIComponent(id)}` : '/api/accounts';
+                await dispatcherAccountsApiRequest(path, {
+                    method: id ? 'PUT' : 'POST',
                     body: JSON.stringify(payload)
                 });
-                const result = await response.json().catch(() => null);
-                if (!response.ok) throw new Error(result?.error || `Unable to save account (${response.status})`);
-                const savedRole = String(result?.account?.role || '').trim().toLowerCase();
-                if (savedRole !== role) {
-                    throw new Error('The selected role was not persisted. Apply the SAFEZONE role migration and redeploy the account function.');
-                }
                 closeDispatcherAccountModal();
                 await loadDispatcherAccounts();
             } catch (error) {
@@ -1831,23 +1830,37 @@ window.openLightbox = function(url) {
             const output = document.getElementById('output');
             const count = document.getElementById('recordCount');
             if (showLoading && output) output.innerHTML = '<div class="p-8 text-center text-slate-400">Loading...</div>';
-            if (!window.supabaseClient) return;
-
-            const { data, error } = await window.supabaseClient
-                .from('incidents')
-                .select('*')
-                .order('created_at', { ascending: false, nullsFirst: false });
-
-            if (error) {
+            try {
+                const payload = await reportApiRequest('/api/incidents');
+                const data = Array.isArray(payload.incidents) ? payload.incidents : [];
+                allReports = Array.isArray(data) ? data : [];
+                renderReports();
+                window.processReportLocationBackfill?.(allReports)?.catch?.(error => {
+                    console.warn('[Reports] Report address backfill failed:', error);
+                });
+            } catch (error) {
                 if (count) count.textContent = 'Unable to load reports';
-                if (output) output.innerHTML = `<div class="p-8 text-center text-sm text-red-500">${escapeHtml(error.message)}</div>`;
-                return;
+                if (output) output.innerHTML = `<div class="p-8 text-center text-sm text-red-500">${escapeHtml(error.message || 'Failed to load reports.')}</div>`;
             }
-            allReports = Array.isArray(data) ? data : [];
-            renderReports();
-            window.processReportLocationBackfill?.(allReports)?.catch?.(error => {
-                console.warn('[Reports] Report address backfill failed:', error);
-            });
+        }
+
+        const REPORT_API_BASE_URL = window.SAFEZONE_API_URL || 'http://localhost:3000';
+        async function reportApiRequest(path, options = {}) {
+            const token = sessionStorage.getItem('safezoneApiToken');
+            if (!token) throw new Error('Please sign in again to access reports.');
+            const headers = { Accept: 'application/json', Authorization: `Bearer ${token}`, ...(options.headers || {}) };
+            if (options.body) headers['Content-Type'] = 'application/json';
+            let response;
+            try {
+                response = await fetch(`${REPORT_API_BASE_URL}${path}`, { ...options, headers });
+            } catch (_) {
+                throw new Error('Unable to connect to the SafeZone server. Check that the backend is running.');
+            }
+            let payload = {};
+            try { payload = await response.json(); } catch (_) {}
+            if (response.status === 401 || response.status === 403) throw new Error('Your session is invalid or expired. Please sign in again.');
+            if (!response.ok || payload.success === false) throw new Error(payload.message || `Server request failed (${response.status}).`);
+            return payload;
         }
 
         function updateCustomDateRangeVisibility() {
@@ -1877,34 +1890,14 @@ window.openLightbox = function(url) {
             updateCustomDateRangeVisibility();
         }
 
-        let reportRecordsChannel = null;
+        let reportRefreshTimer = null;
         function subscribeToReportRecordChanges() {
-            if (reportRecordsChannel || !window.supabaseClient?.channel) return;
-            reportRecordsChannel = window.supabaseClient
-                .channel('reports-page-updates')
-                .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'incidents' }, payload => {
-                    const incoming = payload.new;
-                    if (!incoming?.id) return;
-                    allReports = [incoming, ...allReports.filter(report => String(report.id) !== String(incoming.id))];
-                    renderReports();
-                    window.processReportLocationBackfill?.([incoming])?.catch?.(error => console.warn('[Reports] Incoming address lookup failed:', error));
-                })
-                .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'incidents' }, payload => {
-                    const incoming = payload.new;
-                    if (!incoming?.id) return;
-                    const exists = allReports.some(report => String(report.id) === String(incoming.id));
-                    allReports = exists
-                        ? allReports.map(report => String(report.id) === String(incoming.id) ? incoming : report)
-                        : [incoming, ...allReports];
-                    renderReports();
-                    window.processReportLocationBackfill?.([incoming])?.catch?.(error => console.warn('[Reports] Updated address lookup failed:', error));
-                })
-                .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'incidents' }, payload => {
-                    const removedId = payload.old?.id;
-                    allReports = allReports.filter(report => String(report.id) !== String(removedId));
-                    renderReports();
-                })
-                .subscribe(status => console.log('[Reports] Realtime status:', status));
+            if (reportRefreshTimer) return;
+            // SQL Server has no client Realtime channel here; refresh while the Reports view is open.
+            reportRefreshTimer = window.setInterval(() => {
+                const page = document.getElementById('view-reports');
+                if (!document.hidden && page && !page.classList.contains('hidden')) loadReportRecords();
+            }, 30000);
         }
 
         if (document.readyState === 'loading') {
@@ -2063,42 +2056,20 @@ window.openLightbox = function(url) {
 
             const submitButton = document.getElementById('submitReportBtn');
             if (submitButton) { submitButton.disabled = true; submitButton.textContent = 'Submitting...'; }
+            const selectedAddress = String(_selectedLocationAddress || '').trim();
             const record = {
                 category: _selectedIncidentType,
                 description,
                 latitude: _selectedLatLng.lat,
                 longitude: _selectedLatLng.lng,
-                location_name: _selectedLocationAddress || null,
-                address: _selectedLocationAddress || null,
-                device_id: 'ADMIN',
-                created_at: new Date().toISOString(),
-                // New reports must wait for an explicit admin confirmation.
-                // Keep this value aligned with the map workflow and the
-                // incidents table status contract.
-                status: 'active'
+                location_name: selectedAddress || `Location (${_selectedLatLng.lat.toFixed(6)}, ${_selectedLatLng.lng.toFixed(6)})`,
+                address: selectedAddress || null,
+                device_id: 'ADMIN'
             };
             try {
-                let result = await window.supabaseClient
-                    .from('incidents')
-                    .insert([record])
-                    .select('*')
-                    .maybeSingle();
-
-                if (result.error && /(location_name|address).*schema cache|column.*(location_name|address)/i.test(result.error.message || '')) {
-                    const { location_name, address, ...compatibleRecord } = record;
-                    result = await window.supabaseClient
-                        .from('incidents')
-                        .insert([compatibleRecord])
-                        .select('*')
-                        .maybeSingle();
-                }
-
-                const { data, error } = result;
-                               if (error) throw error;
+                const result = await reportApiRequest('/api/incidents', { method: 'POST', body: JSON.stringify(record) });
+                const data = result.incident;
                 if (!data) throw new Error('The report could not be submitted.');
-                if (String(data.status || '').toLowerCase().trim() !== 'active') {
-                    throw new Error(`The database saved incident status "${data.status || '-'}" instead of "active".`);
-                }
 
                 await window.recordActivityLog?.({
                     action: 'created',

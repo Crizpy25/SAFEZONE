@@ -6,6 +6,25 @@ let leafletLoadAttempt = null;
 let mapTileLayer = null;
 let mapTileRetryTimer = null;
 let mapFirstTileLoaded = false;
+const MAP_API_BASE_URL = window.SAFEZONE_API_URL || 'http://localhost:3000';
+
+async function mapApiRequest(path, options = {}) {
+    const token = sessionStorage.getItem('safezoneApiToken');
+    const headers = { Accept: 'application/json', ...(options.headers || {}) };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (options.body) headers['Content-Type'] = 'application/json';
+    let response;
+    try {
+        response = await fetch(`${MAP_API_BASE_URL}${path}`, { ...options, headers });
+    } catch (_) {
+        throw new Error('Unable to connect to the SafeZone server. Check that the backend is running.');
+    }
+    let payload = {};
+    try { payload = await response.json(); } catch (_) {}
+    if (response.status === 401 || response.status === 403) throw new Error('Your session is invalid or expired. Please sign in again.');
+    if (!response.ok || payload.success === false) throw new Error(payload.message || `Server request failed (${response.status}).`);
+    return payload;
+}
 
 function setMapStatus(status, message) {
     const overlay = document.getElementById('mapStatusOverlay');
@@ -128,40 +147,12 @@ function getCurrentAdminInfo() {
 }
 
 async function claimReport(reportId) {
-    const adminId = sessionStorage.getItem('adminUserID');
-    if (!adminId) throw new Error('The administrator session is unavailable. Please sign in again.');
-    if (!window.supabaseClient) throw new Error('The incident update service is unavailable.');
-    try {
-        const { data: adminData, error: adminError } = await window.supabaseClient
-            .from('admins')
-            .select('fullname')
-            .eq('id', adminId)
-            .maybeSingle();
-
-        if (adminError) throw adminError;
-
-        const adminName = adminData?.fullname || null;
-        const updateData = { status: 'responding' };
-        if (adminName) updateData.handled_by = adminName;
-
-        const { data, error } = await window.supabaseClient
-            .from('incidents')
-            .update(updateData)
-            .eq('id', reportId)
-            .eq('status', 'active')
-            .select('*')
-            .maybeSingle();
-
-        if (error) throw error;
-        if (!data) return false;
-        if (String(data.status || '').toLowerCase().trim() !== 'responding') {
-            throw new Error(`The database saved incident status "${data.status || '-'}" instead of "responding".`);
-        }
-        return data;
-    } catch (e) {
-        console.error('Failed to claim report:', e);
-        throw e;
-    }
+    if (!sessionStorage.getItem('safezoneApiToken')) throw new Error('Please sign in again to respond to incidents.');
+    const result = await mapApiRequest(`/api/incidents/${encodeURIComponent(reportId)}/status`, {
+        method: 'PATCH', body: JSON.stringify({ status: 'responding' })
+    });
+    const current = window.allIncidentRecords.find(item => String(item.id) === String(reportId)) || {};
+    return { ...current, status: result.status || 'responding' };
 }
 
 async function acceptReport(reportId) {
@@ -328,21 +319,7 @@ function initializeMap() {
     window.orangeIcon = markerIcon('images/marker-icon-orange.png');
 
     async function loadStations() {
-        if (!window.supabaseClient) {
-            console.error('Supabase client is not initialized');
-            return;
-        }
-
-        const { data: stations, error } = await window.supabaseClient
-            .from('stations')
-            .select('*')
-            .order('station_type')
-            .order('station_name');
-
-        if (error) {
-            console.error('Error loading stations:', error);
-            return;
-        }
+        const { stations } = await mapApiRequest('/api/stations');
 
         // Clear existing station markers so refreshing does not create duplicates.
         window.policeLayer.clearLayers();
@@ -356,6 +333,7 @@ function initializeMap() {
         };
 
         (stations || []).forEach(station => {
+            if (!['true', '1', 't'].includes(String(station.is_active).trim().toLowerCase())) return;
             const lat = Number(station.latitude);
             const lng = Number(station.longitude);
             if (!Number.isFinite(lat) || !Number.isFinite(lng) || !isPointInPolygon(lat, lng)) return;
@@ -1571,16 +1549,8 @@ async function loadReports() {
         return;
     }
     try {
-        const { data, error } = await window.supabaseClient
-            .from('incidents')
-            .select('*')
-            .order('created_at', { ascending: false });
-
-        if (error) {
-            console.error('Error loading reports:', error);
-            return;
-        }
-        if (!data) return;
+        const { incidents } = await mapApiRequest('/api/incidents');
+        const data = Array.isArray(incidents) ? incidents : [];
 
         window.allIncidentRecords = Array.isArray(data) ? data : [];
         updateIncidentAnalyticsBar();
@@ -1880,57 +1850,23 @@ async function markAsResolved(incidentId) {
 
 async function markAsCancelled(incidentId) {
     const id = String(incidentId);
-    if (!id || !window.supabaseClient) return false;
-
-    const adminId = sessionStorage.getItem('adminUserID');
-    let adminName = sessionStorage.getItem('adminFullName') || sessionStorage.getItem('adminUser') || null;
-
-    if (!adminName && adminId) {
-        try {
-            const { data } = await window.supabaseClient
-                .from('admins')
-                .select('fullname')
-                .eq('id', adminId)
-                .maybeSingle();
-            adminName = data?.fullname || null;
-        } catch (error) {
-            console.error('Failed to fetch admin info for markAsCancelled:', error);
-        }
-    }
-
-    const updateData = {
-        status: 'cancelled',
-        handled_by: adminName || adminId || 'Responder'
-    };
+    if (!id) return false;
 
     try {
-        const { data, error } = await window.supabaseClient
-            .from('incidents')
-            .update(updateData)
-            .eq('id', id)
-            .select('*');
-
-        if (error) throw error;
-        if (!data || data.length === 0) throw new Error('The report could not be cancelled.');
-
-        await window.recordActivityLog?.({
-            action: 'status_changed',
-            category: 'reports',
-            description: 'Cancelled incident report.',
-            target_type: 'incident',
-            target_id: id,
-            new_values: { status: data[0].status }
+        const result = await mapApiRequest(`/api/incidents/${encodeURIComponent(id)}/status`, {
+            method: 'PATCH', body: JSON.stringify({ status: 'cancelled' })
         });
-
-        upsertIncidentAnalyticsRecord(data[0]);
+        const updated = { ...(window.allIncidentRecords.find(item => String(item.id) === id) || {}), status: result.status || 'cancelled' };
+        upsertIncidentAnalyticsRecord(updated);
         removeMarkerFromMap(id);
+        await loadReports();
         renderNotificationPanel();
         updateActiveCounters();
 
         const detailsModal = document.getElementById('detailsModal');
-        if (detailsModal && !detailsModal.classList.contains('hidden')) openMapReportDetails(data[0]);
+        if (detailsModal && !detailsModal.classList.contains('hidden')) openMapReportDetails(updated);
         const notificationModal = document.getElementById('notificationDetailsModal');
-        if (notificationModal && !notificationModal.classList.contains('hidden')) openNotificationDetailsModal(data[0]);
+        if (notificationModal && !notificationModal.classList.contains('hidden')) openNotificationDetailsModal(updated);
 
         return true;
     } catch (error) {
@@ -1946,13 +1882,13 @@ function getReportWorkflowAction(report) {
     if (['responding', 'in_progress', 'in progress', 'assigned', 'en_route', 'en route', 'en-route'].includes(status)) {
         return { label: 'Confirmed', nextStatus: null, disabled: true };
     }
-    if (status === 'active') return { label: 'Confirm Report', nextStatus: 'responding' };
+    if (status === 'pending' || status === 'active') return { label: 'Confirm Report', nextStatus: 'responding' };
     return null;
 }
 
 async function advanceReportWorkflow(incidentId) {
     const id = String(incidentId || '');
-    if (!id || !window.supabaseClient || reportWorkflowUpdatesInProgress.has(id)) return false;
+    if (!id || reportWorkflowUpdatesInProgress.has(id)) return false;
 
     reportWorkflowUpdatesInProgress.add(id);
     const workflowButtons = [...document.querySelectorAll('[data-report-workflow-id]')]
@@ -1963,9 +1899,7 @@ async function advanceReportWorkflow(incidentId) {
     });
 
     try {
-        const { data: report, error: readError } = await window.supabaseClient
-            .from('incidents').select('*').eq('id', id).maybeSingle();
-        if (readError) throw readError;
+        const report = window.allIncidentRecords.find(item => String(item.id) === id);
         if (!report) throw new Error('The report could not be found.');
 
         const action = getReportWorkflowAction(report);
@@ -1977,25 +1911,14 @@ async function advanceReportWorkflow(incidentId) {
         ));
 
         let updatedReport;
-        if (action.nextStatus === 'responding' && String(report.status || '').toLowerCase().trim() === 'active') {
+        if (action.nextStatus === 'responding' && ['pending', 'active'].includes(String(report.status || '').toLowerCase().trim())) {
             updatedReport = await claimReport(id);
             if (!updatedReport) throw new Error('The incident could not be confirmed. It may already be assigned to another administrator.');
         } else {
-            const adminId = sessionStorage.getItem('adminUserID');
-            const adminName = sessionStorage.getItem('adminFullName') || sessionStorage.getItem('adminUser') || null;
-            const updateData = {
-                status: action.nextStatus,
-                ...(report.handled_by || adminName || adminId ? { handled_by: report.handled_by || adminName || adminId } : {})
-            };
-            const { data, error } = await window.supabaseClient
-                .from('incidents')
-                .update(updateData)
-                .eq('id', id)
-                .eq('status', report.status)
-                .select('*');
-            if (error) throw error;
-            if (!data || data.length === 0) throw new Error('The report status could not be updated. It may have already changed.');
-            updatedReport = data[0];
+            const result = await mapApiRequest(`/api/incidents/${encodeURIComponent(id)}/status`, {
+                method: 'PATCH', body: JSON.stringify({ status: action.nextStatus })
+            });
+            updatedReport = { ...report, status: result.status };
         }
 
         if (!updatedReport) throw new Error('The database did not return the updated incident.');
@@ -2178,49 +2101,6 @@ window.openNotificationDetails = function (reportOrId) {
         : window.allIncidents?.find(item => String(item.id) === String(reportOrId));
     if (report) openNotificationDetailsModal(report);
 };
-
-if (window.supabaseClient) {
-    window.supabaseClient
-        .channel('map-incidents-workflow')
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'incidents' }, payload => {
-            const id = String(payload.new?.id || payload.old?.id || '');
-            const report = payload.new;
-
-            if (payload.eventType === 'DELETE') {
-                removeIncidentAnalyticsRecord(id);
-                removeMarkerFromMap(id);
-            } else if (!report) {
-                return;
-            } else {
-                upsertIncidentAnalyticsRecord(report);
-                const terminal = isTerminalIncidentStatus(report.status);
-
-                if (terminal) {
-                    removeMarkerFromMap(id);
-                } else {
-                    removeMarkerFromMap(id);
-                    addIncidentMarker(report);
-                }
-
-                if (window.allIncidents) {
-                    const exists = window.allIncidents.some(item => String(item.id) === id);
-                    window.allIncidents = terminal
-                        ? window.allIncidents.filter(item => String(item.id) !== id)
-                        : exists
-                            ? window.allIncidents.map(item => String(item.id) === id ? report : item)
-                            : [report, ...window.allIncidents];
-                }
-
-                renderNotificationPanel();
-                updateActiveCounters();
-                window.processReportLocationBackfill?.([report])?.catch?.(error => {
-                    console.warn('[Map] Realtime report address lookup failed:', error);
-                });
-                if (typeof window.loadAnalytics === 'function') window.loadAnalytics();
-            }
-        })
-        .subscribe(status => console.log('[Map Incidents Realtime]', status));
-}
 
 subscribeToCallerLocations();
 
